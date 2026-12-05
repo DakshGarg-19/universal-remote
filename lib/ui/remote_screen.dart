@@ -11,7 +11,8 @@ import 'settings_screen.dart';
 import 'theme.dart';
 import 'widgets/aurora_background.dart';
 import 'widgets/glass.dart';
-import 'widgets/touchpad.dart';
+import 'widgets/tv_apps_sheet.dart';
+import 'widgets/user_custom_layout.dart';
 
 class RemoteScreen extends StatefulWidget {
   const RemoteScreen({super.key});
@@ -22,8 +23,6 @@ class RemoteScreen extends StatefulWidget {
 
 class _RemoteScreenState extends State<RemoteScreen>
     with WidgetsBindingObserver {
-  bool _touchpadMode = false; // default to D-pad (clearer for most users)
-
   @override
   void initState() {
     super.initState();
@@ -48,32 +47,23 @@ class _RemoteScreenState extends State<RemoteScreen>
     }
   }
 
-  void _openNumpad(AtvController c) {
-    Haptics.tap();
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: Colors.transparent,
-      builder: (_) => _NumpadSheet(c: c),
-    );
-  }
-
-  void _openKeyboard(AtvController c) {
+  void _openTextInput(AtvController c) {
     Haptics.tap();
     showModalBottomSheet(
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
-      builder: (_) => _KeyboardSheet(c: c),
+      builder: (_) => _TextInputSheet(c: c),
     );
   }
 
-  void _openRokuApps(AtvController c) {
+  void _openQuickAccess(AtvController c) {
     Haptics.tap();
     showModalBottomSheet(
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
-      builder: (_) => _RokuAppsSheet(c: c),
+      builder: (_) => TvAppsQuickAccessSheet(c: c),
     );
   }
 
@@ -82,7 +72,10 @@ class _RemoteScreenState extends State<RemoteScreen>
     // Read once (no rebuild on every notify). The header rebuilds itself on
     // connection changes; the body rebuilds only when the layout changes.
     final c = context.read<AtvController>();
-    final layout = context.select<AtvController, RemoteLayout>((x) => x.layout);
+    final layoutKey = context.select<AtvController, (RemoteLayout, String?, int?)>(
+      (x) => (x.layout, x.activeCustomLayoutId, x.activeCustomLayout?.updatedAt),
+    );
+    final layout = layoutKey.$1;
     return Scaffold(
       backgroundColor: AppTheme.bg0,
       body: AuroraBackground(
@@ -92,6 +85,7 @@ class _RemoteScreenState extends State<RemoteScreen>
               Column(
                 children: [
                   _Header(c: c),
+                  _AuthRejectedBanner(c: c),
                   Expanded(
                     child: Padding(
                       padding: const EdgeInsets.fromLTRB(18, 2, 18, 12),
@@ -108,7 +102,7 @@ class _RemoteScreenState extends State<RemoteScreen>
                           ),
                         ),
                         child: KeyedSubtree(
-                          key: ValueKey(layout),
+                          key: ValueKey(layoutKey),
                           child: _buildLayout(c, layout),
                         ),
                       ),
@@ -127,156 +121,33 @@ class _RemoteScreenState extends State<RemoteScreen>
 
   Widget _buildLayout(AtvController c, RemoteLayout layout) {
     switch (layout) {
-      case RemoteLayout.minimal:
-        return _minimalLayout(c);
-      case RemoteLayout.touchpad:
-        return _touchpadLayout(c);
       case RemoteLayout.classic:
         return _ClassicLayout(
           c: c,
-          onKeyboard: () => _openKeyboard(c),
-          onNumpad: () => _openNumpad(c),
+          onTextInput: () => _openTextInput(c),
         );
-      case RemoteLayout.balanced:
-        return _balancedLayout(c);
-    }
-  }
-
-  Widget _navArea(AtvController c, {required bool touchpad}) {
-    return Center(
-      child: AnimatedSwitcher(
-        duration: const Duration(milliseconds: 280),
-        transitionBuilder: (child, a) => FadeTransition(
-          opacity: a,
-          child: ScaleTransition(
-            scale: Tween(begin: 0.96, end: 1.0).animate(a),
-            child: child,
-          ),
-        ),
-        child: touchpad
-            ? Touchpad(
-                key: const ValueKey('tp'),
-                onKey: c.sendKey,
-                onOk: () => c.sendKey(KeyCode.dpadCenter),
-              )
-            : _DPad(key: const ValueKey('dpad'), c: c),
-      ),
-    );
-  }
-
-  // --- Balanced (default): everything, with a dpad/touchpad toggle ---
-  Widget _balancedLayout(AtvController c) {
-    return Column(
-      children: [
-        _UtilityRow(c: c),
-        const SizedBox(height: 12),
-        _ModeToggle(
-          touchpad: _touchpadMode,
-          onChanged: (v) => setState(() => _touchpadMode = v),
-        ),
-        const SizedBox(height: 10),
-        Expanded(child: _navArea(c, touchpad: _touchpadMode)),
-        const SizedBox(height: 10),
-        _NavRow(
+      case RemoteLayout.custom:
+        return _CustomLayout(
           c: c,
-          onKeyboard: () => _openKeyboard(c),
-          onNumpad: () => _openNumpad(c),
-          onRokuApps: () => _openRokuApps(c),
-        ),
-        const SizedBox(height: 12),
-        _MediaBar(c: c),
-        const SizedBox(height: 10),
-        _VolumeChannelRow(c: c),
-      ],
-    );
-  }
-
-  // --- Minimal: big dpad + back/home + volume only ---
-  Widget _minimalLayout(AtvController c) {
-    return Column(
-      children: [
-        const SizedBox(height: 8),
-        Expanded(child: Center(child: _DPad(c: c))),
-        const SizedBox(height: 16),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-          children: [
-            GlassIconButton(
-              icon: DirIcons.back(context),
-              size: 58,
-              onTap: () => c.sendKey(KeyCode.back),
-              tooltip: S.of(context).back,
-            ),
-            GlassIconButton(
-              icon: Icons.home_rounded,
-              size: 58,
-              glowColor: AppTheme.accent,
-              onTap: () => c.sendKey(KeyCode.home),
-              tooltip: S.of(context).home,
-            ),
-            GlassIconButton(
-              icon: Icons.power_settings_new_rounded,
-              size: 58,
-              glowColor: AppTheme.danger,
-              iconColor: AppTheme.danger,
-              haptic: HapticStyle.power,
-              onTap: () => c.sendKey(KeyCode.power),
-              tooltip: S.of(context).power,
-            ),
-            // Air mouse (gyroscope) toggle.
-            _AirMouseButton(c: c, size: 58),
-          ],
-        ),
-        const SizedBox(height: 16),
-        _VolumeChannelRow(c: c),
-      ],
-    );
-  }
-
-  // --- Touchpad-first: large swipe pad + compact button row ---
-  Widget _touchpadLayout(AtvController c) {
-    return Column(
-      children: [
-        const SizedBox(height: 6),
-        Expanded(
-          child: Touchpad(
-            onKey: c.sendKey,
-            onOk: () => c.sendKey(KeyCode.dpadCenter),
-            // Drag = real cursor move (CVTE) or dpad steps (Android TV).
-            onMove: c.moveCursor,
-          ),
-        ),
-        const SizedBox(height: 14),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-          children: [
-            GlassIconButton(
-              icon: DirIcons.back(context),
-              size: 50,
-              onTap: () => c.sendKey(KeyCode.back),
-              tooltip: S.of(context).back,
-            ),
-            GlassIconButton(
-              icon: Icons.home_rounded,
-              size: 50,
-              onTap: () => c.sendKey(KeyCode.home),
-              tooltip: S.of(context).home,
-            ),
-            // Air mouse (gyroscope) toggle.
-            _AirMouseButton(c: c, size: 50),
-            GlassIconButton(
-              icon: Icons.keyboard_rounded,
-              size: 50,
-              onTap: () => _openKeyboard(c),
-              tooltip: S.of(context).keyboard,
-            ),
-            _MicButton(c: c, size: 50),
-          ],
-        ),
-        const SizedBox(height: 14),
-        _VolumeChannelRow(c: c),
-      ],
-    );
+          onTextInput: () => _openTextInput(c),
+          onQuickAccess: () => _openQuickAccess(c),
+        );
+      case RemoteLayout.userCustom:
+        final def = c.activeCustomLayout;
+        if (def != null) {
+          return UserCustomLayoutView(
+            layout: def,
+            controller: c,
+            onTextInput: () => _openTextInput(c),
+            onQuickAccess: () => _openQuickAccess(c),
+          );
+        }
+        return _CustomLayout(
+          c: c,
+          onTextInput: () => _openTextInput(c),
+          onQuickAccess: () => _openQuickAccess(c),
+        );
+    }
   }
 }
 
@@ -727,495 +598,75 @@ class _PulsingDotState extends State<_PulsingDot>
   }
 }
 
-// ====================== Utility / Nav rows ======================
-
-class _UtilityRow extends StatelessWidget {
+class _AuthRejectedBanner extends StatelessWidget {
   final AtvController c;
-  const _UtilityRow({required this.c});
+  const _AuthRejectedBanner({required this.c});
 
   @override
   Widget build(BuildContext context) {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-      children: [
-        GlassIconButton(
-          icon: Icons.power_settings_new_rounded,
-          glowColor: AppTheme.danger,
-          iconColor: AppTheme.danger,
-          haptic: HapticStyle.power,
-          onTap: () => c.sendKey(KeyCode.power),
-          tooltip: S.of(context).power,
-        ),
-        GlassIconButton(
-          icon: Icons.input_rounded,
-          onTap: () => c.sendKey(KeyCode.input),
-          tooltip: S.of(context).source,
-        ),
-        GlassIconButton(
-          icon: Icons.tune_rounded,
-          onTap: () => c.sendKey(KeyCode.settings),
-          tooltip: S.of(context).settings,
-        ),
-        // Air mouse (gyroscope) toggle.
-        _AirMouseButton(c: c, size: 60),
-        _MicButton(c: c, size: 60),
-      ],
-    );
-  }
-}
-
-class _NavRow extends StatelessWidget {
-  final AtvController c;
-  final VoidCallback onKeyboard;
-  final VoidCallback onNumpad;
-  final VoidCallback? onRokuApps;
-  const _NavRow({
-    required this.c,
-    required this.onKeyboard,
-    required this.onNumpad,
-    this.onRokuApps,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    // The apps grid is Roku-only; show it in place of the keyboard there.
-    final isRoku = context.select<AtvController, bool>(
-        (x) => x.activeProtocol == RemoteProtocol.roku);
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-      children: [
-        GlassIconButton(
-          icon: DirIcons.back(context),
-          size: 54,
-          onTap: () => c.sendKey(KeyCode.back),
-          tooltip: S.of(context).back,
-        ),
-        GlassIconButton(
-          icon: Icons.home_rounded,
-          size: 54,
-          glowColor: AppTheme.accent,
-          onTap: () => c.sendKey(KeyCode.home),
-          tooltip: S.of(context).home,
-        ),
-        GlassIconButton(
-          icon: Icons.dialpad_rounded,
-          size: 54,
-          onTap: onNumpad,
-          tooltip: S.of(context).numbers,
-        ),
-        if (isRoku && onRokuApps != null)
-          GlassIconButton(
-            icon: Icons.apps_rounded,
-            size: 54,
-            glowColor: const Color(0xFF6E2EE6),
-            onTap: onRokuApps!,
-            tooltip: S.of(context).apps,
-          )
-        else
-          GlassIconButton(
-            icon: Icons.keyboard_rounded,
-            size: 54,
-            onTap: onKeyboard,
-            tooltip: S.of(context).keyboard,
-          ),
-      ],
-    );
-  }
-}
-
-// ============================ Mode toggle ============================
-
-class _ModeToggle extends StatelessWidget {
-  final bool touchpad;
-  final ValueChanged<bool> onChanged;
-  const _ModeToggle({required this.touchpad, required this.onChanged});
-
-  @override
-  Widget build(BuildContext context) {
-    return Center(
+    final rejected =
+        context.select<AtvController, bool>((x) => x.authRejected);
+    if (!rejected) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
       child: GlassPanel(
-        radius: AppTheme.rXl,
-        padding: const EdgeInsets.all(5),
-        blur: 12,
+        radius: AppTheme.rMd,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        tint: AppTheme.warning.withValues(alpha: 0.14),
+        border: Border.all(color: AppTheme.warning.withValues(alpha: 0.45)),
         child: Row(
-          mainAxisSize: MainAxisSize.min,
           children: [
-            _segment(S.of(context).dpad, Icons.gamepad_rounded, !touchpad,
-                () => onChanged(false)),
-            _segment(S.of(context).touchpad, Icons.touch_app_rounded, touchpad,
-                () => onChanged(true)),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _segment(
-      String label, IconData icon, bool selected, VoidCallback onTap) {
-    return Pressable(
-      scale: 0.95,
-      haptic: HapticStyle.select,
-      onTap: onTap,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 220),
-        curve: Curves.easeOut,
-        padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 9),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(AppTheme.rXl),
-          gradient: selected ? AppTheme.accentGradient : null,
-          boxShadow:
-              selected ? AppTheme.glow(AppTheme.accent, strength: 0.35) : null,
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon,
-                size: 18, color: selected ? Colors.white : AppTheme.textMid),
-            const SizedBox(width: 7),
-            Text(
-              label,
-              style: TextStyle(
-                color: selected ? Colors.white : AppTheme.textMid,
-                fontWeight: FontWeight.w600,
-                fontSize: 14,
+            const Icon(Icons.key_off_rounded,
+                color: AppTheme.warning, size: 20),
+            const SizedBox(width: 10),
+            const Expanded(
+              child: Text(
+                'TV rejected saved pairing. Re-pair to reconnect.',
+                style: TextStyle(color: AppTheme.textHi, fontSize: 13),
               ),
             ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-// ============================ D-Pad ============================
-
-class _DPad extends StatelessWidget {
-  final AtvController c;
-  const _DPad({super.key, required this.c});
-
-  @override
-  Widget build(BuildContext context) {
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 268, maxHeight: 268),
-        child: AspectRatio(
-          aspectRatio: 1,
-          child: Stack(
-            alignment: Alignment.center,
-            children: [
-              // Outer ring
-              GlassPanel(
-                radius: 999,
-                padding: EdgeInsets.zero,
-                blur: 18,
-                child: const SizedBox.expand(),
-              ),
-              // Direction arrows
-              Align(
-                alignment: Alignment.topCenter,
-                child: _arrow(context, Icons.keyboard_arrow_up_rounded,
-                    S.of(context).up, () => c.sendKey(KeyCode.dpadUp)),
-              ),
-              Align(
-                alignment: Alignment.bottomCenter,
-                child: _arrow(context, Icons.keyboard_arrow_down_rounded,
-                    S.of(context).down, () => c.sendKey(KeyCode.dpadDown)),
-              ),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: _arrow(context, Icons.keyboard_arrow_left_rounded,
-                    S.of(context).left, () => c.sendKey(KeyCode.dpadLeft)),
-              ),
-              Align(
-                alignment: Alignment.centerRight,
-                child: _arrow(context, Icons.keyboard_arrow_right_rounded,
-                    S.of(context).right, () => c.sendKey(KeyCode.dpadRight)),
-              ),
-              // OK center
-              Semantics(
-                button: true,
-                label: S.of(context).ok,
-                excludeSemantics: true,
-                child: Pressable(
-                  scale: 0.88,
-                  haptic: HapticStyle.confirm,
-                  glow: AppTheme.accent,
-                  onTap: () => c.sendKey(KeyCode.dpadCenter),
-                  child: Container(
-                    width: 92,
-                    height: 92,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      gradient: AppTheme.accentGradient,
-                      boxShadow: AppTheme.glow(AppTheme.accent, strength: 0.5),
-                    ),
-                    alignment: Alignment.center,
-                    child: const Text('OK',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w700,
-                          fontSize: 19,
-                          letterSpacing: 1,
-                        )),
-                  ),
+            TextButton(
+              onPressed: () {
+                Haptics.confirm();
+                c.repairActiveTv();
+              },
+              child: const Text(
+                'Re-pair',
+                style: TextStyle(
+                  color: AppTheme.accent,
+                  fontWeight: FontWeight.w700,
                 ),
               ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _arrow(
-      BuildContext context, IconData icon, String label, VoidCallback onTap) {
-    return Semantics(
-      button: true,
-      label: label,
-      excludeSemantics: true,
-      child: SizedBox(
-        width: 70,
-        height: 70,
-        child: HoldRepeat(
-          onTrigger: onTap,
-          // Slower repeat than volume — navigation steps shouldn't race.
-          initialDelay: const Duration(milliseconds: 500),
-          interval: const Duration(milliseconds: 180),
-          child: Center(
-            child: Icon(icon, size: 36, color: AppTheme.textHi),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-// ============================ Media ============================
-
-class _MediaBar extends StatelessWidget {
-  final AtvController c;
-  const _MediaBar({required this.c});
-
-  @override
-  Widget build(BuildContext context) {
-    return GlassPanel(
-      radius: AppTheme.rLg,
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-        children: [
-          _icon(Icons.fast_rewind_rounded,
-              () => c.sendKey(KeyCode.mediaRewind)),
-          _icon(Icons.skip_previous_rounded,
-              () => c.sendKey(KeyCode.mediaPrevious)),
-          _icon(Icons.play_arrow_rounded,
-              () => c.sendKey(KeyCode.mediaPlayPause),
-              big: true),
-          _icon(Icons.skip_next_rounded, () => c.sendKey(KeyCode.mediaNext)),
-          _icon(Icons.fast_forward_rounded,
-              () => c.sendKey(KeyCode.mediaFastForward)),
-        ],
-      ),
-    );
-  }
-
-  Widget _icon(IconData icon, VoidCallback onTap, {bool big = false}) {
-    return Pressable(
-      scale: 0.85,
-      glow: big ? AppTheme.accent : null,
-      haptic: HapticStyle.tap,
-      onTap: onTap,
-      child: Container(
-        width: big ? 52 : 44,
-        height: big ? 52 : 44,
-        decoration: big
-            ? const BoxDecoration(
-                shape: BoxShape.circle, gradient: AppTheme.accentGradient)
-            : null,
-        child: Icon(icon,
-            size: big ? 30 : 26, color: big ? Colors.white : AppTheme.textHi),
-      ),
-    );
-  }
-}
-
-// ====================== Volume + Channel ======================
-
-class _VolumeChannelRow extends StatelessWidget {
-  final AtvController c;
-  const _VolumeChannelRow({required this.c});
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      children: [
-        Expanded(
-          child: _RockerPill(
-            icon: Icons.volume_up_rounded,
-            label: S.of(context).volShort,
-            onUp: () => c.sendKey(KeyCode.volumeUp),
-            onDown: () => c.sendKey(KeyCode.volumeDown),
-          ),
-        ),
-        const SizedBox(width: 10),
-        GlassIconButton(
-          icon: Icons.volume_off_rounded,
-          size: 56,
-          iconSize: 24,
-          onTap: () => c.sendKey(KeyCode.volumeMute),
-          tooltip: S.of(context).mute,
-        ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: _RockerPill(
-            icon: Icons.live_tv_rounded,
-            label: S.of(context).chShort,
-            onUp: () => c.sendKey(KeyCode.channelUp),
-            onDown: () => c.sendKey(KeyCode.channelDown),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-/// A vertical-feel rocker: minus on the left, label+icon in the middle, plus
-/// on the right. Used for both Volume and Channel.
-class _RockerPill extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final VoidCallback onUp;
-  final VoidCallback onDown;
-  const _RockerPill({
-    required this.icon,
-    required this.label,
-    required this.onUp,
-    required this.onDown,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return GlassPanel(
-      radius: AppTheme.rXl,
-      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-      child: Row(
-        children: [
-          HoldRepeat(
-            onTrigger: onDown,
-            child: const Padding(
-              padding: EdgeInsets.all(11),
-              child: Icon(Icons.remove_rounded, color: AppTheme.textHi),
-            ),
-          ),
-          Expanded(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(icon, size: 16, color: AppTheme.textMid),
-                Text(label,
-                    style: const TextStyle(
-                        color: AppTheme.textMid,
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 1)),
-              ],
-            ),
-          ),
-          HoldRepeat(
-            onTrigger: onUp,
-            child: const Padding(
-              padding: EdgeInsets.all(11),
-              child: Icon(Icons.add_rounded, color: AppTheme.textHi),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ====================== Numpad sheet ======================
-
-class _NumpadSheet extends StatelessWidget {
-  final AtvController c;
-  const _NumpadSheet({required this.c});
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.all(16),
-      child: GlassPanel(
-        radius: AppTheme.rLg,
-        padding: const EdgeInsets.fromLTRB(24, 14, 24, 26),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 40,
-              height: 4,
-              margin: const EdgeInsets.only(bottom: 18),
-              decoration: BoxDecoration(
-                color: AppTheme.glassStroke,
-                borderRadius: BorderRadius.circular(2),
-              ),
-            ),
-            GridView.count(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              crossAxisCount: 3,
-              mainAxisSpacing: 14,
-              crossAxisSpacing: 14,
-              childAspectRatio: 1.5,
-              children: [
-                for (var n = 1; n <= 9; n++) _digit(n),
-                _ghost(),
-                _digit(0),
-                _ghost(),
-              ],
             ),
           ],
         ),
       ),
     );
   }
-
-  Widget _digit(int n) {
-    return Pressable(
-      scale: 0.9,
-      haptic: HapticStyle.tap,
-      onTap: () => c.sendKey(KeyCode.digit(n)),
-      child: Container(
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: AppTheme.glassTint,
-          borderRadius: BorderRadius.circular(AppTheme.rMd),
-          border: Border.all(color: AppTheme.glassStroke),
-        ),
-        child: Text('$n',
-            style: const TextStyle(
-                color: AppTheme.textHi,
-                fontSize: 26,
-                fontWeight: FontWeight.w600)),
-      ),
-    );
-  }
-
-  Widget _ghost() => const SizedBox.shrink();
 }
 
-// ====================== Keyboard sheet ======================
+// ====================== Unified Text Input sheet ======================
 
-class _KeyboardSheet extends StatefulWidget {
+class _TextInputSheet extends StatefulWidget {
   final AtvController c;
-  const _KeyboardSheet({required this.c});
+  const _TextInputSheet({required this.c});
 
   @override
-  State<_KeyboardSheet> createState() => _KeyboardSheetState();
+  State<_TextInputSheet> createState() => _TextInputSheetState();
 }
 
-class _KeyboardSheetState extends State<_KeyboardSheet> {
-  final _controller = TextEditingController();
+class _TextInputSheetState extends State<_TextInputSheet> {
+  late final TextEditingController _controller;
   String _previous = '';
+
+  @override
+  void initState() {
+    super.initState();
+    final initial = widget.c.imeStatus?.value ?? '';
+    _previous = initial;
+    _controller = TextEditingController(text: initial);
+    _controller.selection = TextSelection.collapsed(offset: initial.length);
+  }
 
   @override
   void dispose() {
@@ -1224,29 +675,20 @@ class _KeyboardSheetState extends State<_KeyboardSheet> {
   }
 
   void _onChanged(String value) {
-    if (value.length > _previous.length && value.startsWith(_previous)) {
-      widget.c.sendText(value.substring(_previous.length));
-    } else if (value.length < _previous.length &&
-        _previous.startsWith(value)) {
-      for (var i = 0; i < _previous.length - value.length; i++) {
-        widget.c.backspace();
-      }
-    } else {
-      for (var i = 0; i < _previous.length; i++) {
-        widget.c.backspace();
-      }
-      widget.c.sendText(value);
-    }
+    widget.c.syncTextInput(previous: _previous, current: value);
     _previous = value;
   }
 
   @override
   Widget build(BuildContext context) {
     final bottom = MediaQuery.of(context).viewInsets.bottom;
+    final ime = context
+        .select<AtvController, RemoteTextFieldStatus?>((c) => c.imeStatus);
     return Padding(
       padding: EdgeInsets.only(bottom: bottom),
       child: GlassPanel(
         radius: AppTheme.rLg,
+        tint: AppTheme.bg1,
         padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -1256,26 +698,56 @@ class _KeyboardSheetState extends State<_KeyboardSheet> {
               child: Container(
                 width: 40,
                 height: 4,
-                margin: const EdgeInsets.only(bottom: 16),
+                margin: const EdgeInsets.only(bottom: 14),
                 decoration: BoxDecoration(
                   color: AppTheme.glassStroke,
                   borderRadius: BorderRadius.circular(2),
                 ),
               ),
             ),
-            Text(S.of(context).typeOnTv,
-                style: TextStyle(
-                    color: AppTheme.textHi,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600)),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    ime != null && ime.label.isNotEmpty
+                        ? ime.label
+                        : S.of(context).typeOnTv,
+                    style: const TextStyle(
+                      color: AppTheme.textHi,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: (ime != null ? AppTheme.success : AppTheme.accent2)
+                        .withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    ime != null ? 'TV IME synced' : 'Direct key input',
+                    style: TextStyle(
+                      color: ime != null ? AppTheme.success : AppTheme.textMid,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
             const SizedBox(height: 12),
             TextField(
               controller: _controller,
               autofocus: true,
+              keyboardType: TextInputType.text,
               style: const TextStyle(color: AppTheme.textHi),
               onChanged: _onChanged,
               textInputAction: TextInputAction.search,
               onSubmitted: (_) {
+                Haptics.confirm();
                 widget.c.enter();
                 Navigator.pop(context);
               },
@@ -1284,17 +756,40 @@ class _KeyboardSheetState extends State<_KeyboardSheet> {
                 hintStyle: const TextStyle(color: AppTheme.textLo),
                 filled: true,
                 fillColor: Colors.black.withValues(alpha: 0.25),
-                suffixIcon: IconButton(
-                  icon: const Icon(Icons.backspace_outlined,
-                      color: AppTheme.textMid),
-                  onPressed: () {
-                    widget.c.backspace();
-                    if (_controller.text.isNotEmpty) {
-                      _controller.text = _controller.text
-                          .substring(0, _controller.text.length - 1);
-                      _previous = _controller.text;
-                    }
-                  },
+                suffixIcon: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (_controller.text.isNotEmpty)
+                      IconButton(
+                        icon: const Icon(Icons.close_rounded,
+                            color: AppTheme.textMid, size: 18),
+                        tooltip: 'Clear',
+                        onPressed: () {
+                          Haptics.tap();
+                          _controller.clear();
+                          _onChanged('');
+                          setState(() {});
+                        },
+                      ),
+                    IconButton(
+                      icon: const Icon(Icons.backspace_outlined,
+                          color: AppTheme.textMid),
+                      onPressed: () {
+                        Haptics.tap();
+                        if (_controller.text.isNotEmpty) {
+                          final next = _controller.text
+                              .substring(0, _controller.text.length - 1);
+                          _controller.text = next;
+                          _controller.selection =
+                              TextSelection.collapsed(offset: next.length);
+                          _onChanged(next);
+                          setState(() {});
+                        } else {
+                          widget.c.backspace();
+                        }
+                      },
+                    ),
+                  ],
                 ),
                 enabledBorder: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(AppTheme.rSm),
@@ -1323,12 +818,18 @@ class _KeyboardSheetState extends State<_KeyboardSheet> {
   }
 }
 
-/// Push-to-talk mic button: hold to stream voice to the TV, release to stop.
-/// Pulses red while recording.
+/// Dual-mode microphone button:
+/// - Tap: Mode A (Native Android TV voice assistant streaming). Tap again to stop.
+/// - Press & hold: Mode B (Phone on-device speech dictation into focused TV field).
 class _MicButton extends StatefulWidget {
   final AtvController c;
   final double size;
-  const _MicButton({required this.c, required this.size});
+  final VoidCallback? onTextInputFallback;
+  const _MicButton({
+    required this.c,
+    required this.size,
+    this.onTextInputFallback,
+  });
 
   @override
   State<_MicButton> createState() => _MicButtonState();
@@ -1336,7 +837,6 @@ class _MicButton extends StatefulWidget {
 
 class _MicButtonState extends State<_MicButton>
     with SingleTickerProviderStateMixin {
-  bool _recording = false;
   late final AnimationController _pulse = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 900),
@@ -1348,125 +848,222 @@ class _MicButtonState extends State<_MicButton>
     super.dispose();
   }
 
-  Future<void> _down() async {
-    Haptics.confirm();
-    final ok = await widget.c.startVoice();
-    if (!mounted) return;
-    if (ok) {
-      setState(() => _recording = true);
+  void _syncPulse(VoiceMode mode) {
+    final active = mode != VoiceMode.idle;
+    if (active && !_pulse.isAnimating) {
       _pulse.repeat(reverse: true);
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(widget.c.lastError ?? 'Voice unavailable'),
-          backgroundColor: AppTheme.danger.withValues(alpha: 0.9),
-          behavior: SnackBarBehavior.floating,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(AppTheme.rSm),
-          ),
-        ),
-      );
+    } else if (!active && _pulse.isAnimating) {
+      _pulse
+        ..stop()
+        ..reset();
     }
   }
 
-  Future<void> _up() async {
-    if (!_recording) return;
-    await widget.c.stopVoice();
+  Future<void> _onTap() async {
+    Haptics.confirm();
+    final wasNative = widget.c.voiceMode == VoiceMode.nativeTv;
+    final ok = await widget.c.toggleNativeVoice();
     if (!mounted) return;
-    setState(() => _recording = false);
-    _pulse.stop();
-    _pulse.reset();
+    if (!wasNative && !ok && widget.c.lastError != null) {
+      _showVoiceError(widget.c.lastError!, showTextFallback: false);
+    }
+  }
+
+  Future<void> _onHoldStart(LongPressStartDetails _) async {
+    Haptics.confirm();
+    final ok = await widget.c.startPhoneDictation();
+    if (!mounted) return;
+    if (!ok && widget.c.lastError != null) {
+      _showVoiceError(widget.c.lastError!, showTextFallback: true);
+    }
+  }
+
+  Future<void> _onHoldEnd(LongPressEndDetails _) async {
+    await widget.c.finishPhoneDictation();
+  }
+
+  Future<void> _onHoldCancel() async {
+    await widget.c.cancelPhoneDictation();
+  }
+
+  void _showVoiceError(String message, {required bool showTextFallback}) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: AppTheme.danger.withValues(alpha: 0.92),
+        behavior: SnackBarBehavior.floating,
+        action: showTextFallback && widget.onTextInputFallback != null
+            ? SnackBarAction(
+                label: S.of(context).textInput,
+                textColor: Colors.white,
+                onPressed: widget.onTextInputFallback!,
+              )
+            : null,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(AppTheme.rSm),
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final s = widget.size;
+    final mode = context.select<AtvController, VoiceMode>((c) => c.voiceMode);
+    _syncPulse(mode);
+    final active = mode != VoiceMode.idle;
+    final isHold = mode == VoiceMode.phoneDictation;
     return Semantics(
       button: true,
       label: S.of(context).mic,
-      hint: _recording ? S.of(context).listening : null,
-      child: GestureDetector(
-        onTapDown: (_) => _down(),
-        onTapUp: (_) => _up(),
-        onTapCancel: _up,
-        child: AnimatedBuilder(
-          animation: _pulse,
-          builder: (context, _) {
-            final glow = _recording ? AppTheme.danger : AppTheme.accent2;
-          final pulse = _recording ? (0.4 + _pulse.value * 0.5) : 0.35;
-          return Container(
-            width: s,
-            height: s,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              gradient: _recording
-                  ? const LinearGradient(
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                      colors: [Color(0xFFFF5C73), Color(0xFFFF8A5C)],
-                    )
-                  : const LinearGradient(
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                      colors: [Color(0x1AFFFFFF), Color(0x0DFFFFFF)],
+      hint: active
+          ? (isHold
+              ? 'Release to insert dictated text'
+              : 'Tap to stop TV voice search')
+          : 'Tap for TV voice search, hold to dictate text',
+      child: Tooltip(
+        message: 'Tap: TV voice · Hold: Dictate',
+        child: GestureDetector(
+          onTap: _onTap,
+          onLongPressStart: _onHoldStart,
+          onLongPressEnd: _onHoldEnd,
+          onLongPressCancel: _onHoldCancel,
+          child: AnimatedBuilder(
+            animation: _pulse,
+            builder: (context, _) {
+              final glow = !active
+                  ? AppTheme.accent2
+                  : (isHold ? AppTheme.accent2 : AppTheme.danger);
+              final pulse = active ? (0.45 + _pulse.value * 0.5) : 0.35;
+              return Container(
+                width: s,
+                height: s,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: !active
+                      ? const LinearGradient(
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                          colors: [Color(0x1AFFFFFF), Color(0x0DFFFFFF)],
+                        )
+                      : LinearGradient(
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                          colors: isHold
+                              ? const [Color(0xFF8B5CF6), Color(0xFF23DDF5)]
+                              : const [Color(0xFFFF5C73), Color(0xFFFF8A5C)],
+                        ),
+                  border: Border.all(color: AppTheme.glassStroke, width: 1),
+                  boxShadow: [
+                    BoxShadow(
+                      color: glow.withValues(alpha: pulse),
+                      blurRadius: active ? 24 : 16,
+                      spreadRadius: active ? _pulse.value * 3 : -2,
                     ),
-              border: Border.all(color: AppTheme.glassStroke, width: 1),
-              boxShadow: [
-                BoxShadow(
-                  color: glow.withValues(alpha: pulse),
-                  blurRadius: _recording ? 24 : 16,
-                  spreadRadius: _recording ? _pulse.value * 3 : -2,
+                  ],
                 ),
-              ],
-            ),
-            child: Icon(
-              _recording ? Icons.mic : Icons.mic_none_rounded,
-              size: s * 0.45,
-              color: _recording ? Colors.white : AppTheme.textHi,
-            ),
-          );
-          },
+                child: Icon(
+                  active ? Icons.mic_rounded : Icons.mic_none_rounded,
+                  size: s * 0.45,
+                  color: active ? Colors.white : AppTheme.textHi,
+                ),
+              );
+            },
+          ),
         ),
       ),
     );
   }
 }
 
-/// Bottom overlay shown while a voice session is active: an animated waveform
-/// + "Listening…" so the user knows the mic is live.
+/// Bottom overlay shown while either Mode A (TV Voice) or Mode B (Phone
+/// Dictation) is active.
 class _ListeningOverlay extends StatelessWidget {
   const _ListeningOverlay();
 
   @override
   Widget build(BuildContext context) {
-    final active = context.select<AtvController, bool>((c) => c.voiceActive);
+    final mode = context.select<AtvController, VoiceMode>((c) => c.voiceMode);
+    final status =
+        context.select<AtvController, String>((c) => c.voiceStatusLabel);
+    final partial =
+        context.select<AtvController, String>((c) => c.dictationPartial);
+    final c = context.read<AtvController>();
+
+    final active = mode != VoiceMode.idle;
+    final isDictation = mode == VoiceMode.phoneDictation;
+    final tint = isDictation
+        ? AppTheme.accent2.withValues(alpha: 0.2)
+        : AppTheme.danger.withValues(alpha: 0.16);
+
     return AnimatedSwitcher(
       duration: const Duration(milliseconds: 220),
       child: !active
           ? const SizedBox.shrink()
           : Align(
-              key: const ValueKey('listening'),
+              key: ValueKey(mode),
               alignment: Alignment.bottomCenter,
               child: Padding(
-                padding: const EdgeInsets.only(bottom: 24),
+                padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
                 child: GlassPanel(
                   radius: AppTheme.rXl,
                   padding:
-                      const EdgeInsets.symmetric(horizontal: 22, vertical: 14),
-                  tint: AppTheme.danger.withValues(alpha: 0.14),
+                      const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+                  tint: tint,
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       const _Waveform(),
                       const SizedBox(width: 14),
-                      Text(
-                        S.of(context).listening,
-                        style: const TextStyle(
-                          color: AppTheme.textHi,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w600,
+                      Flexible(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              status.isNotEmpty
+                                  ? status
+                                  : (isDictation
+                                      ? 'Dictating (on-device)…'
+                                      : S.of(context).listening),
+                              style: const TextStyle(
+                                color: AppTheme.textHi,
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            Text(
+                              isDictation
+                                  ? (partial.isNotEmpty
+                                      ? '"$partial"'
+                                      : 'Release mic to insert into TV')
+                                  : 'Tap mic or Stop when finished',
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: AppTheme.textMid,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
+                      if (!isDictation) ...[
+                        const SizedBox(width: 12),
+                        TextButton(
+                          onPressed: () {
+                            Haptics.tap();
+                            c.stopVoice();
+                          },
+                          child: const Text(
+                            'Stop',
+                            style: TextStyle(
+                              color: AppTheme.textHi,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -1531,21 +1128,18 @@ class _WaveformState extends State<_Waveform>
   }
 }
 
-/// Classic TV-remote layout inspired by common universal-remote apps:
-/// - top utility row (power / guide / input / home)
-/// - large circular D-pad with OK center and arrows, plus four "corner" keys
-///   (back / info / menu / exit) tucked around it
+/// Classic TV-remote layout:
+/// - top utility row (power / guide / input / home — 3D button removed)
+/// - large circular D-pad with OK center and arrows, plus corner keys
+///   (info / back / tv settings — sliders icon removed)
 /// - vertical Volume and Channel rocker columns on the left/right, with
-///   mute / numbers / keyboard stacked in the middle.
-/// Built entirely with Material icons and our glass design system.
+///   mute / unified Text Input / mic stacked in the middle.
 class _ClassicLayout extends StatelessWidget {
   final AtvController c;
-  final VoidCallback onKeyboard;
-  final VoidCallback onNumpad;
+  final VoidCallback onTextInput;
   const _ClassicLayout({
     required this.c,
-    required this.onKeyboard,
-    required this.onNumpad,
+    required this.onTextInput,
   });
 
   @override
@@ -1553,7 +1147,7 @@ class _ClassicLayout extends StatelessWidget {
     final s = S.of(context);
     return Column(
       children: [
-        // --- Top utility row: Power · Guide · Input · Home (Unimote order) ---
+        // --- Top utility row: Power · Guide · Input · Home ---
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceEvenly,
           children: [
@@ -1573,8 +1167,6 @@ class _ClassicLayout extends StatelessWidget {
               tooltip: s.guide,
             ),
             GlassIconButton(
-              // Source/Input: arrow pointing into a screen (matches the
-              // standard "Source" remote key), not the HDMI-plug glyph.
               icon: Icons.input_rounded,
               size: 52,
               onTap: () => c.sendKey(KeyCode.input),
@@ -1587,8 +1179,6 @@ class _ClassicLayout extends StatelessWidget {
               onTap: () => c.sendKey(KeyCode.home),
               tooltip: s.home,
             ),
-            // Air mouse (gyroscope) toggle.
-            _AirMouseButton(c: c, size: 52),
           ],
         ),
         const SizedBox(height: 18),
@@ -1599,12 +1189,12 @@ class _ClassicLayout extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 14),
-        // --- Narrow side VOL / CH columns; center mute / numbers / keyboard ---
+        // --- Narrow side VOL / CH columns; center Mute · Text Input · Mic ---
         SizedBox(
           height: 184,
           child: Row(
             children: [
-              // Left VOL column — narrow vertical pill (like a real remote).
+              // Left VOL column — narrow vertical pill.
               SizedBox(
                 width: 62,
                 child: _VRocker(
@@ -1614,19 +1204,11 @@ class _ClassicLayout extends StatelessWidget {
                   onDown: () => c.sendKey(KeyCode.volumeDown),
                 ),
               ),
-              // Center column: Numbers · Mute · Keyboard — distinct from the
-              // top row (Input/Home) and the corner keys (Menu/Info), so no
-              // function is duplicated.
+              // Center column: Mute · Text Input · Mic.
               Expanded(
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                   children: [
-                    GlassIconButton(
-                      icon: Icons.dialpad_rounded,
-                      size: 52,
-                      onTap: onNumpad,
-                      tooltip: s.numbers,
-                    ),
                     GlassIconButton(
                       icon: Icons.volume_off_rounded,
                       size: 52,
@@ -1636,8 +1218,13 @@ class _ClassicLayout extends StatelessWidget {
                     GlassIconButton(
                       icon: Icons.keyboard_rounded,
                       size: 52,
-                      onTap: onKeyboard,
-                      tooltip: s.keyboard,
+                      onTap: onTextInput,
+                      tooltip: s.textInput,
+                    ),
+                    _MicButton(
+                      c: c,
+                      size: 52,
+                      onTextInputFallback: onTextInput,
                     ),
                   ],
                 ),
@@ -1660,9 +1247,132 @@ class _ClassicLayout extends StatelessWidget {
   }
 }
 
+/// Right-handed ergonomic Custom preset based on Classic:
+/// - top utility row (power / guide / input)
+/// - preserved circular D-pad with OK center and working corner keys
+/// - lower left: Home + TV Apps Quick Access (thumb reachable)
+/// - lower center: Mute · unified Text Input · Mic
+/// - lower right: vertical VOL pill rocker (primary right-thumb volume)
+class _CustomLayout extends StatelessWidget {
+  final AtvController c;
+  final VoidCallback onTextInput;
+  final VoidCallback onQuickAccess;
+  const _CustomLayout({
+    required this.c,
+    required this.onTextInput,
+    required this.onQuickAccess,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final s = S.of(context);
+    return Column(
+      children: [
+        // --- Top utility row: Power · Guide · Input ---
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+          children: [
+            GlassIconButton(
+              icon: Icons.power_settings_new_rounded,
+              size: 52,
+              glowColor: AppTheme.danger,
+              iconColor: AppTheme.danger,
+              haptic: HapticStyle.power,
+              onTap: () => c.sendKey(KeyCode.power),
+              tooltip: s.power,
+            ),
+            GlassIconButton(
+              icon: Icons.menu_book_rounded,
+              size: 52,
+              onTap: () => c.sendKey(KeyCode.guide),
+              tooltip: s.guide,
+            ),
+            GlassIconButton(
+              icon: Icons.input_rounded,
+              size: 52,
+              onTap: () => c.sendKey(KeyCode.input),
+              tooltip: s.input,
+            ),
+          ],
+        ),
+        const SizedBox(height: 18),
+        // --- Circular D-pad (preserved without redesign) ---
+        Expanded(
+          child: Center(
+            child: _ClassicDpad(c: c),
+          ),
+        ),
+        const SizedBox(height: 14),
+        // --- Left: Home & Quick Access; Center: Mute / Text Input / Mic; Right: VOL ---
+        SizedBox(
+          height: 184,
+          child: Row(
+            children: [
+              SizedBox(
+                width: 62,
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: [
+                    GlassIconButton(
+                      icon: Icons.home_rounded,
+                      size: 58,
+                      glowColor: AppTheme.accent,
+                      onTap: () => c.sendKey(KeyCode.home),
+                      tooltip: s.home,
+                    ),
+                    GlassIconButton(
+                      icon: Icons.apps_rounded,
+                      size: 58,
+                      glowColor: AppTheme.accent2,
+                      onTap: onQuickAccess,
+                      tooltip: s.quickAccess,
+                    ),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: [
+                    GlassIconButton(
+                      icon: Icons.volume_off_rounded,
+                      size: 52,
+                      onTap: () => c.sendKey(KeyCode.volumeMute),
+                      tooltip: s.mute,
+                    ),
+                    GlassIconButton(
+                      icon: Icons.keyboard_rounded,
+                      size: 52,
+                      onTap: onTextInput,
+                      tooltip: s.textInput,
+                    ),
+                    _MicButton(
+                      c: c,
+                      size: 52,
+                      onTextInputFallback: onTextInput,
+                    ),
+                  ],
+                ),
+              ),
+              SizedBox(
+                width: 62,
+                child: _VRocker(
+                  icon: Icons.volume_up_rounded,
+                  label: s.volShort,
+                  onUp: () => c.sendKey(KeyCode.volumeUp),
+                  onDown: () => c.sendKey(KeyCode.volumeDown),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 /// Circular D-pad: outer glass ring, arrows at N/E/S/W, OK in the center, and
-/// four small "corner" keys (back / info / menu / exit) around the ring —
-/// matching the classic universal-remote arrangement.
+/// working corner keys (info / back / tv settings — dead sliders removed).
 class _ClassicDpad extends StatelessWidget {
   final AtvController c;
   const _ClassicDpad({required this.c});
@@ -1677,14 +1387,7 @@ class _ClassicDpad extends StatelessWidget {
         child: Stack(
           alignment: Alignment.center,
           children: [
-            // Corner keys, arranged like a classic remote:
-            //   top-left  = tools/menu      top-right    = info
-            //   bot-left  = back            bot-right    = exit
-            Align(
-              alignment: const Alignment(-0.95, -0.95),
-              child: _corner(Icons.tune_rounded, s.menu,
-                  () => c.sendKey(KeyCode.menu)),
-            ),
+            // Working corner keys: top-right = Info, bot-left = Back, bot-right = TV Settings.
             Align(
               alignment: const Alignment(0.95, -0.95),
               child: _corner(Icons.info_outline_rounded, s.info,
@@ -1851,232 +1554,6 @@ class _VRocker extends StatelessWidget {
             ),
           ),
         ],
-      ),
-    );
-  }
-}
-
-/// Toggle button for the gyroscope "air mouse". While active, tilting the
-/// phone moves the pointer (real cursor on CVTE, DPAD steps on Android TV).
-/// Glows blue and shows a "3D rotation" icon while running.
-class _AirMouseButton extends StatefulWidget {
-  final AtvController c;
-  final double size;
-  const _AirMouseButton({required this.c, required this.size});
-
-  @override
-  State<_AirMouseButton> createState() => _AirMouseButtonState();
-}
-
-class _AirMouseButtonState extends State<_AirMouseButton>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _pulse = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 1100),
-  );
-
-  bool get _active => widget.c.airMouseActive;
-
-  @override
-  void dispose() {
-    _pulse.dispose();
-    super.dispose();
-  }
-
-  void _toggle() {
-    Haptics.confirm();
-    if (_active) {
-      widget.c.stopAirMouse();
-    } else {
-      widget.c.startAirMouse();
-    }
-  }
-
-  /// Keeps the pulse animation in sync with the controller's actual state —
-  /// important because voice search can stop the air mouse out from under us.
-  void _syncPulse(bool active) {
-    if (active && !_pulse.isAnimating) {
-      _pulse.repeat(reverse: true);
-    } else if (!active && _pulse.isAnimating) {
-      _pulse
-        ..stop()
-        ..reset();
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final s = widget.size;
-    // Watch the real flag so the button reflects external stops (e.g. voice).
-    final active =
-        context.select<AtvController, bool>((c) => c.airMouseActive);
-    _syncPulse(active);
-    return Semantics(
-      button: true,
-      label: 'Air mouse',
-      toggled: _active,
-      excludeSemantics: true,
-      child: GestureDetector(
-        onTap: _toggle,
-        child: AnimatedBuilder(
-          animation: _pulse,
-          builder: (context, _) {
-            final glow = _active ? AppTheme.accent : AppTheme.textMid;
-            final pulse = _active ? (0.4 + _pulse.value * 0.5) : 0.0;
-            return Container(
-              width: s,
-              height: s,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                gradient: _active
-                    ? AppTheme.accentGradient
-                    : const LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: [Color(0x1AFFFFFF), Color(0x0DFFFFFF)],
-                      ),
-                border: Border.all(color: AppTheme.glassStroke, width: 1),
-                boxShadow: [
-                  BoxShadow(
-                    color: glow.withValues(alpha: pulse),
-                    blurRadius: _active ? 22 : 0,
-                    spreadRadius: _active ? _pulse.value * 2 : 0,
-                  ),
-                ],
-              ),
-              child: Icon(
-                Icons.threed_rotation_rounded,
-                size: s * 0.46,
-                color: _active ? Colors.white : AppTheme.textHi,
-              ),
-            );
-          },
-        ),
-      ),
-    );
-  }
-}
-
-/// Bottom sheet listing the apps installed on the connected Roku, fetched live
-/// from the device. Tapping one launches it on the TV. Icons are served by the
-/// Roku itself (`/query/icon/<id>`).
-class _RokuAppsSheet extends StatefulWidget {
-  final AtvController c;
-  const _RokuAppsSheet({required this.c});
-
-  @override
-  State<_RokuAppsSheet> createState() => _RokuAppsSheetState();
-}
-
-class _RokuAppsSheetState extends State<_RokuAppsSheet> {
-  late Future<List<RokuApp>> _future;
-
-  @override
-  void initState() {
-    super.initState();
-    _future = widget.c.rokuApps();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final target = widget.c.rokuTarget;
-    return DraggableScrollableSheet(
-      initialChildSize: 0.6,
-      minChildSize: 0.4,
-      maxChildSize: 0.9,
-      expand: false,
-      builder: (context, scroll) => GlassPanel(
-        radius: AppTheme.rLg,
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-        child: Column(
-          children: [
-            Container(
-              width: 40,
-              height: 4,
-              margin: const EdgeInsets.only(bottom: 14),
-              decoration: BoxDecoration(
-                color: AppTheme.glassStroke,
-                borderRadius: BorderRadius.circular(2),
-              ),
-            ),
-            Text(S.of(context).apps,
-                style: const TextStyle(
-                    color: AppTheme.textHi,
-                    fontSize: 17,
-                    fontWeight: FontWeight.w700)),
-            const SizedBox(height: 12),
-            Expanded(
-              child: FutureBuilder<List<RokuApp>>(
-                future: _future,
-                builder: (context, snap) {
-                  if (snap.connectionState != ConnectionState.done) {
-                    return const Center(
-                        child: CircularProgressIndicator(strokeWidth: 2.4));
-                  }
-                  final apps = snap.data ?? const [];
-                  if (apps.isEmpty) {
-                    return Center(
-                      child: Text(S.of(context).noTvs,
-                          style: const TextStyle(color: AppTheme.textMid)),
-                    );
-                  }
-                  return GridView.builder(
-                    controller: scroll,
-                    gridDelegate:
-                        const SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: 3,
-                      mainAxisSpacing: 14,
-                      crossAxisSpacing: 14,
-                      childAspectRatio: 0.82,
-                    ),
-                    itemCount: apps.length,
-                    itemBuilder: (context, i) {
-                      final app = apps[i];
-                      return Pressable(
-                        onTap: () {
-                          widget.c.launchApp(app.id);
-                          Navigator.pop(context);
-                        },
-                        child: Column(
-                          children: [
-                            Expanded(
-                              child: ClipRRect(
-                                borderRadius:
-                                    BorderRadius.circular(AppTheme.rSm),
-                                child: target == null
-                                    ? const ColoredBox(
-                                        color: AppTheme.surface)
-                                    : Image.network(
-                                        app.iconUrl(target.$1, target.$2),
-                                        fit: BoxFit.cover,
-                                        errorBuilder: (_, e, s) =>
-                                            const ColoredBox(
-                                          color: AppTheme.surface,
-                                          child: Icon(
-                                              Icons.tv_rounded,
-                                              color: AppTheme.textMid),
-                                        ),
-                                      ),
-                              ),
-                            ),
-                            const SizedBox(height: 6),
-                            Text(
-                              app.name,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                  color: AppTheme.textMid, fontSize: 12),
-                            ),
-                          ],
-                        ),
-                      );
-                    },
-                  );
-                },
-              ),
-            ),
-          ],
-        ),
       ),
     );
   }

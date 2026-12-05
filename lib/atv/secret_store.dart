@@ -1,5 +1,6 @@
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
+import 'certificate.dart' show randomHexId;
 import 'log.dart';
 
 /// Secure, OS-backed storage for the sensitive per-TV credentials: the Google TV
@@ -13,6 +14,7 @@ class SecretStore {
   SecretStore({FlutterSecureStorage? storage})
       : _s = storage ??
             const FlutterSecureStorage(
+              aOptions: AndroidOptions(resetOnError: false),
               iOptions: IOSOptions(
                   accessibility: KeychainAccessibility.first_unlock),
             );
@@ -75,6 +77,19 @@ class SecretStore {
   }
 
   // ---- Generic single-value secrets (used by appliances: a hub token / key) ----
+
+  static const String _clientIdKey = 'neon_client_id';
+
+  /// Returns this phone's persistent unique client identifier, generating and
+  /// storing one in secure storage on first use so each phone keeps an
+  /// independent pairing identity.
+  Future<String> getOrCreateClientId() async {
+    final existing = await readRaw(_clientIdKey);
+    if (existing != null && existing.isNotEmpty) return existing;
+    final created = randomHexId(6);
+    await writeRaw(_clientIdKey, created);
+    return created;
+  }
 
   Future<String?> readRaw(String key) async {
     try {

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -15,6 +16,7 @@ import 'ir_backend.dart';
 import 'key_codes.dart';
 import 'lg_backend.dart';
 import 'log.dart';
+import 'on_device_speech.dart';
 import 'roku_backend.dart';
 import 'samsung_backend.dart';
 import 'paired_tv.dart';
@@ -23,46 +25,50 @@ import 'pairing_client.dart';
 import 'remote_client.dart';
 import 'voice_mic.dart';
 import '../i18n/strings.dart';
+import '../ui/layout_models.dart';
 import '../ui/theme.dart' show Haptics;
 
 export '../i18n/strings.dart' show AppLang, AppLangInfo;
 
-export 'backend.dart' show RemoteProtocol, RemoteProtocolLabel;
+export 'backend.dart'
+    show RemoteProtocol, RemoteProtocolLabel, RemoteTextFieldStatus;
 export 'roku_backend.dart' show RokuApp;
 // RemoteLayout / RemoteLayoutInfo are defined in this file and available to importers.
 
 /// Available remote control layouts the user can pick in Settings.
 enum RemoteLayout {
-  /// Top utility row, dpad/touchpad, media, volume+channel rails (default).
-  balanced,
-
-  /// Big dpad + OK, minimal extras.
-  minimal,
-
-  /// Large swipe touchpad with a small button row underneath.
-  touchpad,
-
-  /// Classic TV-remote layout: top row, circular D-pad with buttons in its
-  /// corners, and vertical Volume/Channel columns on the sides.
+  /// Original Classic TV-remote layout (preserved).
   classic,
+
+  /// Right-handed ergonomic preset based on Classic.
+  custom,
+
+  /// User-created layout built in the visual grid editor.
+  userCustom,
 }
 
 extension RemoteLayoutInfo on RemoteLayout {
   String get label => switch (this) {
-        RemoteLayout.balanced => 'Balanced',
-        RemoteLayout.minimal => 'Minimal',
-        RemoteLayout.touchpad => 'Touchpad',
         RemoteLayout.classic => 'Classic',
+        RemoteLayout.custom => 'Custom',
+        RemoteLayout.userCustom => 'Create Your Own',
       };
 
   String get description => switch (this) {
-        RemoteLayout.balanced =>
-          'Full controls: D-pad, media, volume & channels',
-        RemoteLayout.minimal => 'Just the essentials — big D-pad & volume',
-        RemoteLayout.touchpad => 'Large swipe pad with a compact button row',
         RemoteLayout.classic =>
-          'TV-style: D-pad with corner keys, side VOL & CH',
+          'Original TV-style: circular D-pad, side VOL & CH',
+        RemoteLayout.custom =>
+          'Right-handed ergonomic: Home & Apps left, VOL right',
+        RemoteLayout.userCustom =>
+          'Visual drag-and-drop grid builder with custom buttons',
       };
+}
+
+/// Active microphone mode for NEON Remote's dual-mode voice button.
+enum VoiceMode {
+  idle,
+  nativeTv,
+  phoneDictation,
 }
 
 /// Which top-level screen the app is showing.
@@ -82,6 +88,10 @@ enum AppStage {
 class AtvController extends ChangeNotifier {
   static const _kTvs = 'atv_paired_tvs';
   static const _kLayout = 'atv_layout';
+  static const _kLayoutSchemaVersion = 'atv_layout_schema_version';
+  static const _kCustomLayouts = 'atv_custom_layouts_v2';
+  static const _kActiveCustomLayoutId = 'atv_active_custom_layout_id';
+  static const _kAppShortcuts = 'neon_app_shortcuts_v1';
   static const _kHaptics = 'atv_haptics';
   static const _kLang = 'atv_lang';
   static const _kOnboarded = 'atv_onboarded';
@@ -93,7 +103,23 @@ class AtvController extends ChangeNotifier {
   static const _kName = 'atv_name';
 
   /// Secure store for per-TV credentials (certs, keys, Samsung/LG tokens).
-  final SecretStore _secrets = SecretStore();
+  final SecretStore _secrets;
+  final Future<List<DiscoveredTv>> Function() _discoverFn;
+  final RemoteBackend Function(PairedTv tv)? _backendFactory;
+  final VoiceMic _mic;
+  final OnDeviceSpeech _speech;
+
+  AtvController({
+    SecretStore? secrets,
+    Future<List<DiscoveredTv>> Function()? discoverFn,
+    RemoteBackend Function(PairedTv tv)? backendFactory,
+    VoiceMic? mic,
+    OnDeviceSpeech? speech,
+  })  : _secrets = secrets ?? SecretStore(),
+        _discoverFn = discoverFn ?? TvDiscovery.discover,
+        _backendFactory = backendFactory,
+        _mic = mic ?? VoiceMic(),
+        _speech = speech ?? OnDeviceSpeech();
 
   /// All TVs we've paired with, most-recently-used first.
   List<PairedTv> pairedTvs = [];
@@ -112,6 +138,8 @@ class AtvController extends ChangeNotifier {
   PairingClient? _pairing;
   RemoteBackend? _backend;
   StreamSubscription<RemoteConnectionState>? _backendSub;
+  StreamSubscription<RemoteTextFieldStatus?>? _imeSub;
+  RemoteTextFieldStatus? imeStatus;
 
   // Auto-reconnect state.
   Timer? _retryTimer;
@@ -121,6 +149,7 @@ class AtvController extends ChangeNotifier {
 
   RemoteConnectionState connection = RemoteConnectionState.disconnected;
   String? lastError;
+  bool authRejected = false;
   bool busy = false;
   AppStage stage = AppStage.discovery;
   bool loading = true;
@@ -132,9 +161,11 @@ class AtvController extends ChangeNotifier {
   List<DiscoveredTv> discovered = const [];
   bool scanning = false;
 
-  /// The user's chosen remote layout (persisted). Classic is the default —
-  /// the familiar TV-style remote with a circular D-pad and corner keys.
+  /// The user's chosen remote layout (persisted). Classic is the default.
   RemoteLayout layout = RemoteLayout.classic;
+  List<CustomLayoutDef> customLayouts = [];
+  String? activeCustomLayoutId;
+  List<TvAppShortcut> appShortcuts = List.of(TvAppShortcut.defaults);
 
   /// Whether haptic feedback is enabled (persisted).
   bool hapticsEnabled = true;
@@ -146,7 +177,7 @@ class AtvController extends ChangeNotifier {
   bool onboarded = false;
 
   /// App version shown in Settings → About.
-  String get appVersion => '1.0.0';
+  String get appVersion => '1.1.0';
 
   String? get host => _active?.host ?? _pendingHost;
   String get tvName {
@@ -184,16 +215,37 @@ class AtvController extends ChangeNotifier {
       await _persist();
     } else {
       pairedTvs = PairedTv.decodeList(rawTvs);
-      // Rehydrate each TV's credentials from secure storage.
+      // Rehydrate each TV's credentials from secure storage, migrating from
+      // legacy host-keyed entries if the TV gained a stable deviceId.
       for (var i = 0; i < pairedTvs.length; i++) {
-        final s = await _secrets.read(pairedTvs[i].id);
-        if (!s.isEmpty) pairedTvs[i] = pairedTvs[i].withSecrets(s);
+        final tv = pairedTvs[i];
+        var s = await _secrets.read(tv.id);
+        if (s.isEmpty && tv.deviceId.isNotEmpty) {
+          final legacyId = SecretStore.idFor(tv.protocol.name, tv.host);
+          final legacySecrets = await _secrets.read(legacyId);
+          if (!legacySecrets.isEmpty) {
+            await _secrets.write(tv.id, legacySecrets);
+            s = legacySecrets;
+          }
+        }
+        if (!s.isEmpty) pairedTvs[i] = tv.withSecrets(s);
       }
     }
-    layout = RemoteLayout.values.firstWhere(
-      (l) => l.name == prefs.getString(_kLayout),
-      orElse: () => RemoteLayout.classic,
-    );
+    customLayouts =
+        CustomLayoutDef.decodeList(prefs.getString(_kCustomLayouts));
+    activeCustomLayoutId = prefs.getString(_kActiveCustomLayoutId);
+    appShortcuts = TvAppShortcut.decodeList(prefs.getString(_kAppShortcuts));
+
+    final schemaVersion = prefs.getInt(_kLayoutSchemaVersion) ?? 1;
+    final rawLayout = prefs.getString(_kLayout);
+    layout = _migrateLayout(rawLayout);
+    if (layout == RemoteLayout.userCustom && activeCustomLayout == null) {
+      layout = RemoteLayout.classic;
+    }
+    if (schemaVersion < LayoutSchema.currentVersion) {
+      await prefs.setInt(_kLayoutSchemaVersion, LayoutSchema.currentVersion);
+      await prefs.setString(_kLayout, layout.name);
+    }
     hapticsEnabled = prefs.getBool(_kHaptics) ?? true;
     Haptics.enabled = hapticsEnabled;
     onboarded = prefs.getBool(_kOnboarded) ?? false;
@@ -258,8 +310,10 @@ class AtvController extends ChangeNotifier {
   }
 
   void _upsert(PairedTv tv) {
-    pairedTvs
-        .removeWhere((t) => t.host == tv.host && t.protocol == tv.protocol);
+    pairedTvs.removeWhere((t) =>
+        t.protocol == tv.protocol &&
+        ((tv.deviceId.isNotEmpty && t.deviceId == tv.deviceId) ||
+            t.host == tv.host));
     pairedTvs.insert(0, tv);
     _sortTvs();
   }
@@ -294,6 +348,7 @@ class AtvController extends ChangeNotifier {
     await _secrets.delete(target.id); // wipe credentials from the keystore
     await _persist();
     connection = RemoteConnectionState.disconnected;
+    authRejected = false;
     if (_active == null) stage = AppStage.discovery;
     notifyListeners();
   }
@@ -343,13 +398,133 @@ class AtvController extends ChangeNotifier {
     await prefs.setBool(_kOnboarded, true);
   }
 
+  static RemoteLayout _migrateLayout(String? raw) {
+    switch (raw) {
+      case 'custom':
+        return RemoteLayout.custom;
+      case 'userCustom':
+        return RemoteLayout.userCustom;
+      case 'classic':
+      case 'balanced':
+      case 'minimal':
+      case 'touchpad':
+      default:
+        return RemoteLayout.classic;
+    }
+  }
+
+  CustomLayoutDef? get activeCustomLayout {
+    if (customLayouts.isEmpty) return null;
+    if (activeCustomLayoutId != null) {
+      for (final l in customLayouts) {
+        if (l.id == activeCustomLayoutId) return l;
+      }
+    }
+    return customLayouts.first;
+  }
+
   /// Changes the remote layout and persists it.
   Future<void> setLayout(RemoteLayout l) async {
     if (layout == l) return;
     layout = l;
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_kLayoutSchemaVersion, LayoutSchema.currentVersion);
     await prefs.setString(_kLayout, l.name);
+  }
+
+  Future<void> selectCustomLayout(String id) async {
+    if (!customLayouts.any((l) => l.id == id)) return;
+    activeCustomLayoutId = id;
+    layout = RemoteLayout.userCustom;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_kLayoutSchemaVersion, LayoutSchema.currentVersion);
+    await prefs.setString(_kActiveCustomLayoutId, id);
+    await prefs.setString(_kLayout, RemoteLayout.userCustom.name);
+  }
+
+  Future<void> saveCustomLayout(
+    CustomLayoutDef def, {
+    bool activate = true,
+  }) async {
+    final idx = customLayouts.indexWhere((l) => l.id == def.id);
+    if (idx >= 0) {
+      customLayouts[idx] = def;
+    } else {
+      customLayouts.add(def);
+    }
+    if (activate) {
+      activeCustomLayoutId = def.id;
+      layout = RemoteLayout.userCustom;
+    }
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_kLayoutSchemaVersion, LayoutSchema.currentVersion);
+    await prefs.setString(
+      _kCustomLayouts,
+      CustomLayoutDef.encodeList(customLayouts),
+    );
+    if (activate) {
+      await prefs.setString(_kActiveCustomLayoutId, def.id);
+      await prefs.setString(_kLayout, RemoteLayout.userCustom.name);
+    }
+  }
+
+  Future<CustomLayoutDef?> duplicateCustomLayout(String id) async {
+    final idx = customLayouts.indexWhere((l) => l.id == id);
+    if (idx < 0) return null;
+    final src = customLayouts[idx];
+    final copy = src.copyWith(
+      id: 'layout_${_now()}',
+      name: '${src.name} Copy',
+      updatedAt: _now(),
+    );
+    await saveCustomLayout(copy, activate: false);
+    return copy;
+  }
+
+  Future<void> deleteCustomLayout(String id) async {
+    customLayouts.removeWhere((l) => l.id == id);
+    if (activeCustomLayoutId == id) {
+      activeCustomLayoutId =
+          customLayouts.isNotEmpty ? customLayouts.first.id : null;
+      if (layout == RemoteLayout.userCustom && activeCustomLayoutId == null) {
+        layout = RemoteLayout.classic;
+      }
+    }
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _kCustomLayouts,
+      CustomLayoutDef.encodeList(customLayouts),
+    );
+    if (activeCustomLayoutId != null) {
+      await prefs.setString(_kActiveCustomLayoutId, activeCustomLayoutId!);
+    } else {
+      await prefs.remove(_kActiveCustomLayoutId);
+    }
+    await prefs.setString(_kLayout, layout.name);
+  }
+
+  Future<void> resetLayoutToDefault() async {
+    layout = RemoteLayout.classic;
+    activeCustomLayoutId = null;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_kLayoutSchemaVersion, LayoutSchema.currentVersion);
+    await prefs.setString(_kLayout, RemoteLayout.classic.name);
+    await prefs.remove(_kActiveCustomLayoutId);
+  }
+
+  Future<void> saveAppShortcuts(List<TvAppShortcut> shortcuts) async {
+    appShortcuts = List.of(shortcuts);
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _kAppShortcuts,
+      TvAppShortcut.encodeList(appShortcuts),
+    );
   }
 
   // ---------------- Discovery ----------------
@@ -358,7 +533,7 @@ class AtvController extends ChangeNotifier {
     scanning = true;
     notifyListeners();
     try {
-      discovered = await TvDiscovery.discover();
+      discovered = await _discoverFn();
     } catch (e) {
       lastError = e.toString();
     } finally {
@@ -403,13 +578,17 @@ class AtvController extends ChangeNotifier {
         _active = rebound.copyWith(name: name);
         try {
           await _openControl(rebound);
+          authRejected = false;
           _markUsed(rebound);
           stage = AppStage.remote;
           notifyListeners();
           return;
+        } on RemoteNotPairedException catch (e) {
+          // Saved cert was rejected on explicit connect -> allow re-pair flow.
+          atvLog('reconnect saved rejected ${rebound.protocol.name}', e);
         } catch (e) {
-          // Fall through to (re)pair / reconnect.
           atvLog('reconnect saved ${rebound.protocol.name}', e);
+          rethrow;
         }
       }
 
@@ -515,13 +694,21 @@ class AtvController extends ChangeNotifier {
       {String? name, String deviceId = ''}) async {
     final saved =
         _savedForDevice(deviceId, host, RemoteProtocol.googleTv);
-    _pendingCert = saved?.cert ?? await compute(_generateCert, null);
+    final clientId = await _secrets.getOrCreateClientId();
+    _pendingCert = (saved != null && saved.hasCertificate)
+        ? saved.cert
+        : await compute(_generateCert, clientId);
     _pendingHost = host;
     _pendingName = name ?? saved?.name;
     _pendingDeviceId = deviceId.isNotEmpty ? deviceId : (saved?.deviceId ?? '');
     _pendingProtocol = RemoteProtocol.googleTv;
     _pairing?.dispose();
-    _pairing = PairingClient(host: host, cert: _pendingCert!);
+    final shortId = clientId.length >= 6 ? clientId.substring(0, 6) : clientId;
+    _pairing = PairingClient(
+      host: host,
+      cert: _pendingCert!,
+      clientName: 'NEON Remote-$shortId',
+    );
     try {
       await _pairing!.start();
     } catch (e) {
@@ -551,6 +738,7 @@ class AtvController extends ChangeNotifier {
       );
       _upsert(tv);
       _active = tv;
+      authRejected = false;
       await _persist();
       _pairing!.dispose();
       _pairing = null;
@@ -576,24 +764,136 @@ class AtvController extends ChangeNotifier {
 
   // ---------------- Control ----------------
 
-  /// Reconnect to the active TV; for Google TV, re-pair if reachable.
+  /// Reconnects to the active TV using saved credentials without automatically
+  /// popping a pairing-code screen on transient network or TV-restart failures.
   Future<void> connect() async {
-    final tv = _active;
+    var tv = _active;
     if (tv == null) return;
     _userDisconnected = false;
     _setBusy(true);
+    lastError = null;
     try {
-      await _openControl(tv);
-      _markUsed(tv);
+      if (tv.protocol == RemoteProtocol.googleTv && !tv.hasCertificate) {
+        var secrets = await _secrets.read(tv.id);
+        if (secrets.isEmpty && tv.deviceId.isNotEmpty) {
+          final legacy =
+              await _secrets.read(SecretStore.idFor(tv.protocol.name, tv.host));
+          if (!legacy.isEmpty) {
+            await _secrets.write(tv.id, legacy);
+            secrets = legacy;
+          }
+        }
+        if (secrets.isEmpty) {
+          authRejected = true;
+          lastError = 'Saved credentials not found. Tap Re-pair to connect.';
+          return;
+        }
+        tv = tv.withSecrets(secrets);
+        _upsert(tv);
+        _active = tv;
+      }
+
+      try {
+        await _openControl(tv);
+        authRejected = false;
+        _markUsed(tv);
+        return;
+      } on RemoteNotPairedException catch (e) {
+        // Retry once after a short delay in case the TV was dropping an old
+        // session or restarting its remote service.
+        await Future<void>.delayed(const Duration(milliseconds: 1500));
+        if (_disposed || _userDisconnected) return;
+        try {
+          await _openControl(tv);
+          authRejected = false;
+          _markUsed(tv);
+          return;
+        } on RemoteNotPairedException {
+          authRejected = true;
+          lastError =
+              'TV rejected saved pairing. Tap Re-pair to enter a new code.';
+          atvLog('connect auth rejected', e);
+          return;
+        }
+      } catch (e) {
+        // Network/timeout/IP change — try resolving the TV's current IP once
+        // via mDNS/SSDP before giving up for this attempt.
+        atvLog('connect transport error, resolving IP', e);
+        final rebound = await _tryResolveMovedIp(tv);
+        if (rebound != null) {
+          try {
+            await _openControl(rebound);
+            authRejected = false;
+            _markUsed(rebound);
+            return;
+          } catch (e2) {
+            lastError = e2.toString();
+          }
+        } else {
+          lastError = e.toString();
+        }
+        if (_backend != null) {
+          _onUnexpectedDrop(_backend!);
+        }
+      }
+    } finally {
+      _setBusy(false);
+    }
+  }
+
+  /// Attempts to locate [tv] on the network in case DHCP assigned a new IP.
+  Future<PairedTv?> _tryResolveMovedIp(PairedTv tv) async {
+    try {
+      final results = await _discoverFn();
+      discovered = results;
+      DiscoveredTv? match;
+      if (tv.deviceId.isNotEmpty) {
+        for (final d in results) {
+          if (d.protocol == tv.protocol && d.deviceId == tv.deviceId) {
+            match = d;
+            break;
+          }
+        }
+      }
+      if (match == null && tv.name.isNotEmpty) {
+        for (final d in results) {
+          if (d.protocol == tv.protocol && d.name == tv.name) {
+            match = d;
+            break;
+          }
+        }
+      }
+      if (match == null) return null;
+      if (match.host == tv.host && match.port == tv.port) return null;
+      final rebound = tv.copyWith(
+        host: match.host,
+        port: match.port,
+        deviceId: match.deviceId.isNotEmpty ? match.deviceId : tv.deviceId,
+      );
+      _upsert(rebound);
+      _active = rebound;
+      await _persist();
+      return rebound;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Explicitly initiated by the user (e.g. from the Re-pair banner) when the
+  /// TV genuinely invalidated its saved pairing certificate.
+  Future<void> repairActiveTv() async {
+    final tv = _active;
+    if (tv == null || tv.protocol != RemoteProtocol.googleTv) return;
+    _setBusy(true);
+    lastError = null;
+    try {
+      await _beginPairing(tv.host, name: tv.name, deviceId: tv.deviceId);
+      authRejected = false;
+      stage = AppStage.pairing;
+      notifyListeners();
     } catch (e) {
       lastError = e.toString();
-      if (tv.protocol == RemoteProtocol.googleTv &&
-          await _isReachable(tv.host, RemoteClient.port)) {
-        try {
-          await _beginPairing(tv.host, name: tv.name);
-          stage = AppStage.pairing;
-        } catch (_) {/* leave disconnected */}
-      }
+      rethrow;
     } finally {
       _setBusy(false);
     }
@@ -616,6 +916,9 @@ class AtvController extends ChangeNotifier {
     // stale "disconnected" events from the old socket racing the new one.
     await _backendSub?.cancel();
     _backendSub = null;
+    await _imeSub?.cancel();
+    _imeSub = null;
+    imeStatus = null;
     _backend?.dispose();
 
     // Persists a Samsung token / LG client-key obtained during connect.
@@ -628,51 +931,74 @@ class AtvController extends ChangeNotifier {
     }
 
     final RemoteBackend backend;
-    switch (tv.protocol) {
-      case RemoteProtocol.cvte:
-        backend = CvteBackend(host: tv.host, port: tv.port);
-        break;
-      case RemoteProtocol.roku:
-        backend = RokuBackend(host: tv.host, port: tv.port);
-        break;
-      case RemoteProtocol.samsung:
-        backend = SamsungBackend(
-          host: tv.host,
-          port: tv.port,
-          token: tv.authToken.isEmpty ? null : tv.authToken,
-          onToken: saveToken,
-        );
-        break;
-      case RemoteProtocol.lg:
-        backend = LgBackend(
-          host: tv.host,
-          port: tv.port,
-          clientKey: tv.authToken.isEmpty ? null : tv.authToken,
-          onClientKey: saveToken,
-        );
-        break;
-      case RemoteProtocol.ir:
-        backend = IrBackend();
-        break;
-      case RemoteProtocol.googleTv:
-        final ctx = SecurityContext(withTrustedRoots: false);
-        ctx.useCertificateChainBytes(_pemBytes(tv.cert.certificatePem));
-        ctx.usePrivateKeyBytes(_pemBytes(tv.cert.privateKeyPem));
-        backend = GoogleTvBackend(host: tv.host, context: ctx);
-        break;
+    if (_backendFactory != null) {
+      backend = _backendFactory(tv);
+    } else {
+      switch (tv.protocol) {
+        case RemoteProtocol.cvte:
+          backend = CvteBackend(host: tv.host, port: tv.port);
+          break;
+        case RemoteProtocol.roku:
+          backend = RokuBackend(host: tv.host, port: tv.port);
+          break;
+        case RemoteProtocol.samsung:
+          backend = SamsungBackend(
+            host: tv.host,
+            port: tv.port,
+            token: tv.authToken.isEmpty ? null : tv.authToken,
+            onToken: saveToken,
+          );
+          break;
+        case RemoteProtocol.lg:
+          backend = LgBackend(
+            host: tv.host,
+            port: tv.port,
+            clientKey: tv.authToken.isEmpty ? null : tv.authToken,
+            onClientKey: saveToken,
+          );
+          break;
+        case RemoteProtocol.ir:
+          backend = IrBackend();
+          break;
+        case RemoteProtocol.googleTv:
+          final ctx = SecurityContext(withTrustedRoots: false);
+          ctx.useCertificateChainBytes(_pemBytes(tv.cert.certificatePem));
+          ctx.usePrivateKeyBytes(_pemBytes(tv.cert.privateKeyPem));
+          backend = GoogleTvBackend(host: tv.host, context: ctx);
+          break;
+      }
     }
     _backend = backend;
+    if (backend is ImeCapableBackend) {
+      final imeBackend = backend as ImeCapableBackend;
+      imeStatus = imeBackend.imeStatus;
+      _imeSub = imeBackend.imeStatusStream.listen((status) {
+        imeStatus = status;
+        notifyListeners();
+      });
+    } else {
+      imeStatus = null;
+    }
     _backendSub = backend.stateStream.listen((s) {
       connection = s;
-      notifyListeners();
       if (s == RemoteConnectionState.disconnected) {
+        imeStatus = null;
+        if (voiceMode == VoiceMode.nativeTv) {
+          stopVoice();
+        }
         _onUnexpectedDrop(backend);
       } else if (s == RemoteConnectionState.connected) {
         _retryCount = 0;
         _retryTimer?.cancel();
       }
+      notifyListeners();
     });
     await backend.connect();
+    connection = backend.state;
+    if (backend is ImeCapableBackend) {
+      imeStatus = (backend as ImeCapableBackend).imeStatus;
+    }
+    notifyListeners();
   }
 
   /// Schedules an automatic reconnect after an unexpected disconnect, with
@@ -705,6 +1031,95 @@ class AtvController extends ChangeNotifier {
 
   void sendKey(int keyCode) => _backend?.sendKey(keyCode);
   void launchApp(String uri) => _backend?.launchApp(uri);
+
+  /// Launches a configured TV app shortcut strictly on the connected TV.
+  Future<bool> launchTvApp(TvAppShortcut app) async {
+    if (!isConnected || _backend == null) {
+      lastError = 'Connect to your TV first to open ${app.name}.';
+      notifyListeners();
+      return false;
+    }
+    if (!RemoteCommandAction.hasSafeAppScheme(app.uri)) {
+      lastError = 'Invalid app link for ${app.name}.';
+      notifyListeners();
+      return false;
+    }
+    try {
+      _backend!.launchApp(app.uri.trim());
+      return true;
+    } catch (e) {
+      lastError = 'Could not launch ${app.name} on TV: $e';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  /// Synchronizes edits from the native mobile keyboard to the TV without
+  /// duplicating unchanged text. Uses Android TV IME batch edit when active,
+  /// otherwise sends a minimal backspace + key-inject diff.
+  void syncTextInput({
+    required String previous,
+    required String current,
+  }) {
+    final b = _backend;
+    if (b == null) return;
+    if (previous == current) return;
+
+    if (imeStatus != null && b is ImeCapableBackend) {
+      final imeBackend = b as ImeCapableBackend;
+      if (imeBackend.sendImeReplace(
+        replaceStart: 0,
+        replaceEnd: imeStatus!.value.length,
+        text: current,
+      )) {
+        imeStatus = imeBackend.imeStatus;
+        return;
+      }
+    }
+
+    // Minimal diff fallback when TV did not expose RemoteTextFieldStatus.
+    var prefix = 0;
+    final minLen = math.min(previous.length, current.length);
+    while (prefix < minLen &&
+        previous.codeUnitAt(prefix) == current.codeUnitAt(prefix)) {
+      prefix++;
+    }
+    final deletes = previous.length - prefix;
+    for (var i = 0; i < deletes; i++) {
+      b.backspace();
+    }
+    if (prefix < current.length) {
+      b.sendText(current.substring(prefix));
+    }
+  }
+
+  /// Inserts completed text (e.g. Mode B on-device dictation) once at the
+  /// active TV cursor/selection when IME status is present, or via key inject.
+  void insertText(String text) {
+    final clean = text.trim();
+    final b = _backend;
+    if (clean.isEmpty || b == null) return;
+
+    final status = imeStatus;
+    if (status != null && b is ImeCapableBackend) {
+      final imeBackend = b as ImeCapableBackend;
+      final cur = status.value;
+      final start = status.start.clamp(0, cur.length);
+      final end = status.end.clamp(start, cur.length);
+      final needsLeadingSpace =
+          start > 0 && cur.codeUnitAt(start - 1) != 0x20 && !clean.startsWith(' ');
+      final insertion = needsLeadingSpace ? ' $clean' : clean;
+      if (imeBackend.sendImeReplace(
+        replaceStart: start,
+        replaceEnd: end,
+        text: insertion,
+      )) {
+        imeStatus = imeBackend.imeStatus;
+        return;
+      }
+    }
+    b.sendText(clean);
+  }
 
   /// Roku-only: the apps installed on the active TV (empty for other backends).
   Future<List<RokuApp>> rokuApps() async {
@@ -802,43 +1217,231 @@ class AtvController extends ChangeNotifier {
     await prefs.setDouble(_kMouseSens, mouseSensitivity);
   }
 
-  // --- Voice ---
-  bool voiceActive = false;
-  final _mic = VoiceMic();
+  // --- Voice (Mode A: Native TV Voice, Mode B: Phone On-Device Dictation) ---
+  VoiceMode voiceMode = VoiceMode.idle;
+  String voiceStatusLabel = '';
+  String dictationPartial = '';
+  bool get voiceActive => voiceMode != VoiceMode.idle;
 
-  /// Push-to-talk: opens the TV voice session (KEYCODE_SEARCH -> voice_begin),
-  /// then streams the mic until [stopVoice].
+  Timer? _voiceMaxTimer;
+  Timer? _voiceSilenceTimer;
+  Timer? _dictationStopTimer;
+  bool _heardSpeech = false;
+  bool _dictationInserted = false;
+
+  /// Mode A (Tap): toggles the TV's native Android TV voice assistant using
+  /// the phone's microphone streamed over Android TV Remote v2 voice packets.
+  Future<bool> toggleNativeVoice() async {
+    if (voiceMode == VoiceMode.nativeTv) {
+      await stopVoice();
+      return false;
+    }
+    return startVoice();
+  }
+
+  /// Starts Mode A (native TV voice search).
   Future<bool> startVoice() async {
-    if (_backend == null || voiceActive) return false;
-    if (airMouseActive) await stopAirMouse(); // mutually exclusive
+    if (_backend == null || !isConnected) {
+      lastError = 'Connect to your TV first.';
+      notifyListeners();
+      return false;
+    }
+    if (voiceMode == VoiceMode.phoneDictation) {
+      await cancelPhoneDictation();
+    }
+    if (voiceMode == VoiceMode.nativeTv) return false;
+    if (airMouseActive) await stopAirMouse();
+
     if (!await _mic.ensurePermission()) {
       lastError = 'Microphone permission denied';
       notifyListeners();
       return false;
     }
-    voiceActive = true;
+
+    voiceMode = VoiceMode.nativeTv;
+    voiceStatusLabel = 'Starting TV voice…';
+    dictationPartial = '';
+    _heardSpeech = false;
     notifyListeners();
 
-    // Match the reference (androidtvremote2 demo): open the voice session
-    // FIRST (KEYCODE_SEARCH -> wait for voice_begin -> echo begin), and only
-    // then start the mic and stream chunks straight through.
     final ok = await _backend!.startVoice();
     if (!ok) {
-      voiceActive = false;
-      lastError = 'Voice search not available on this TV';
+      voiceMode = VoiceMode.idle;
+      voiceStatusLabel = '';
+      lastError = 'Native voice search not supported on this TV';
       notifyListeners();
       return false;
     }
-    await _mic.start((pcm) => _backend?.sendVoiceChunk(pcm));
+
+    voiceStatusLabel = 'Listening on TV…';
+    notifyListeners();
+
+    _voiceMaxTimer?.cancel();
+    _voiceMaxTimer = Timer(const Duration(seconds: 15), () {
+      if (voiceMode == VoiceMode.nativeTv) stopVoice();
+    });
+
+    await _mic.start((pcm) {
+      if (voiceMode != VoiceMode.nativeTv) return;
+      _backend?.sendVoiceChunk(pcm);
+      if (_pcmHasSpeech(pcm)) {
+        _heardSpeech = true;
+        _voiceSilenceTimer?.cancel();
+        _voiceSilenceTimer = Timer(const Duration(milliseconds: 2500), () {
+          if (voiceMode == VoiceMode.nativeTv) stopVoice();
+        });
+      } else if (_heardSpeech && _voiceSilenceTimer == null) {
+        _voiceSilenceTimer = Timer(const Duration(milliseconds: 2500), () {
+          if (voiceMode == VoiceMode.nativeTv) stopVoice();
+        });
+      }
+    });
     return true;
   }
 
+  static bool _pcmHasSpeech(Uint8List pcm) {
+    for (var i = 0; i + 1 < pcm.length; i += 2) {
+      final raw = pcm[i] | (pcm[i + 1] << 8);
+      final signed = raw >= 0x8000 ? raw - 0x10000 : raw;
+      if (signed.abs() >= 450) return true;
+    }
+    return false;
+  }
+
   Future<void> stopVoice() async {
-    if (!voiceActive) return;
+    _voiceMaxTimer?.cancel();
+    _voiceMaxTimer = null;
+    _voiceSilenceTimer?.cancel();
+    _voiceSilenceTimer = null;
+    if (voiceMode == VoiceMode.phoneDictation) {
+      await cancelPhoneDictation();
+      return;
+    }
+    if (voiceMode != VoiceMode.nativeTv) return;
     await _mic.stop();
     _backend?.endVoice();
-    voiceActive = false;
+    voiceMode = VoiceMode.idle;
+    voiceStatusLabel = '';
+    _heardSpeech = false;
     notifyListeners();
+  }
+
+  /// Mode B (Hold): starts strictly on-device Android speech recognition on
+  /// the phone, inserting the final transcript once into the focused TV field.
+  Future<bool> startPhoneDictation() async {
+    if (_backend == null || !isConnected) {
+      lastError = 'Connect to your TV first.';
+      notifyListeners();
+      return false;
+    }
+    if (voiceMode == VoiceMode.nativeTv) {
+      await stopVoice();
+    }
+    if (voiceMode == VoiceMode.phoneDictation) return false;
+    if (airMouseActive) await stopAirMouse();
+
+    if (!await _mic.ensurePermission()) {
+      lastError = 'Microphone permission denied';
+      notifyListeners();
+      return false;
+    }
+    if (!await _speech.isAvailable()) {
+      lastError =
+          'On-device speech recognition is unavailable on this phone. Use Text Input instead.';
+      notifyListeners();
+      return false;
+    }
+
+    _dictationStopTimer?.cancel();
+    _dictationInserted = false;
+    voiceMode = VoiceMode.phoneDictation;
+    voiceStatusLabel = 'Dictating (on-device)…';
+    dictationPartial = '';
+    notifyListeners();
+
+    final started = await _speech.start(
+      onReady: () {
+        if (voiceMode == VoiceMode.phoneDictation) {
+          voiceStatusLabel = 'Speak now…';
+          notifyListeners();
+        }
+      },
+      onPartial: (partial) {
+        if (voiceMode != VoiceMode.phoneDictation) return;
+        dictationPartial = partial;
+        notifyListeners();
+      },
+      onFinal: (finalText) {
+        _dictationStopTimer?.cancel();
+        if (!_dictationInserted && finalText.trim().isNotEmpty) {
+          _dictationInserted = true;
+          insertText(finalText);
+        }
+        voiceMode = VoiceMode.idle;
+        voiceStatusLabel = '';
+        dictationPartial = '';
+        notifyListeners();
+      },
+      onError: (msg) {
+        _dictationStopTimer?.cancel();
+        lastError = msg;
+        voiceMode = VoiceMode.idle;
+        voiceStatusLabel = '';
+        dictationPartial = '';
+        notifyListeners();
+      },
+      onEnd: () {
+        _dictationStopTimer?.cancel();
+        if (voiceMode == VoiceMode.phoneDictation) {
+          voiceMode = VoiceMode.idle;
+          voiceStatusLabel = '';
+          dictationPartial = '';
+          notifyListeners();
+        }
+      },
+    );
+
+    if (!started) {
+      voiceMode = VoiceMode.idle;
+      voiceStatusLabel = '';
+      dictationPartial = '';
+      notifyListeners();
+    }
+    return started;
+  }
+
+  /// Releases Mode B hold: signals Android's recognizer to finalize and deliver
+  /// the transcript once.
+  Future<void> finishPhoneDictation() async {
+    if (voiceMode != VoiceMode.phoneDictation) return;
+    voiceStatusLabel = 'Finishing dictation…';
+    notifyListeners();
+    await _speech.stop();
+    _dictationStopTimer?.cancel();
+    _dictationStopTimer = Timer(const Duration(seconds: 2), () {
+      if (voiceMode == VoiceMode.phoneDictation) {
+        if (!_dictationInserted && dictationPartial.trim().isNotEmpty) {
+          _dictationInserted = true;
+          insertText(dictationPartial);
+        }
+        voiceMode = VoiceMode.idle;
+        voiceStatusLabel = '';
+        dictationPartial = '';
+        notifyListeners();
+      }
+    });
+  }
+
+  /// Cancels Mode B without inserting text.
+  Future<void> cancelPhoneDictation() async {
+    _dictationStopTimer?.cancel();
+    await _speech.cancel();
+    if (voiceMode == VoiceMode.phoneDictation) {
+      voiceMode = VoiceMode.idle;
+      voiceStatusLabel = '';
+      dictationPartial = '';
+      notifyListeners();
+    }
   }
 
   void _setBusy(bool b) {
@@ -850,8 +1453,13 @@ class AtvController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _retryTimer?.cancel();
+    _voiceMaxTimer?.cancel();
+    _voiceSilenceTimer?.cancel();
+    _dictationStopTimer?.cancel();
     _backendSub?.cancel();
+    _imeSub?.cancel();
     _mic.dispose();
+    _speech.dispose();
     _airMouse.dispose();
     _pairing?.dispose();
     _backend?.dispose();
@@ -862,4 +1470,5 @@ class AtvController extends ChangeNotifier {
 }
 
 /// Runs on a background isolate — RSA keygen is CPU heavy (~1-3s).
-ClientCertificate _generateCert(_) => ClientCertificate.generate();
+ClientCertificate _generateCert(String? clientId) =>
+    ClientCertificate.generate(clientId: clientId);

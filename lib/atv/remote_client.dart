@@ -5,15 +5,32 @@ import 'dart:typed_data';
 import 'framing.dart';
 import 'key_codes.dart';
 import 'messages.dart';
+import '../proto/protobuf.dart';
 
 enum RemoteConnectionState { disconnected, connecting, connected }
 
-/// Thrown when the TV accepts the TLS socket but never starts the control
-/// handshake — i.e. it no longer recognises our certificate and we must pair.
+/// Thrown when the TV accepts the TLS socket and drops it before sending any
+/// control handshake message — i.e. it no longer recognises our certificate.
 class RemoteNotPairedException implements Exception {
   const RemoteNotPairedException();
   @override
   String toString() => 'TV did not accept the connection (not paired)';
+}
+
+/// Thrown when the TV is slow or unreachable during the initial handshake,
+/// without dropping the socket (network/TV startup issue, NOT unpairing).
+class RemoteConnectionTimeoutException implements Exception {
+  const RemoteConnectionTimeoutException();
+  @override
+  String toString() => 'Timed out waiting for the TV handshake';
+}
+
+/// Thrown when the TV replies with a remote_error frame.
+class RemoteProtocolErrorException implements Exception {
+  final String detail;
+  const RemoteProtocolErrorException([this.detail = 'TV protocol error']);
+  @override
+  String toString() => detail;
 }
 
 /// Thrown when the TV doesn't open a voice session (voice not supported / busy).
@@ -57,6 +74,13 @@ class RemoteClient {
   // recognises our certificate). Used to distinguish a real paired connection
   // from a bare TLS socket the TV will silently drop.
   Completer<void>? _handshake;
+  int? tvFeatures;
+  int _negotiatedFeatures = RemoteMessages.activeFeatures;
+  RemoteTextFieldStatus? imeStatus;
+  int _imeCounter = 0;
+  final _imeController = StreamController<RemoteTextFieldStatus?>.broadcast();
+
+  Stream<RemoteTextFieldStatus?> get imeStatusStream => _imeController.stream;
 
   Future<void> connect() async {
     _setState(RemoteConnectionState.connecting);
@@ -80,9 +104,13 @@ class RemoteClient {
     );
 
     // Wait for the TV to begin the control handshake. An unpaired client gets
-    // its socket dropped without any message, so a timeout/close => not paired.
+    // its socket dropped without any message; a timeout means the TV is slow
+    // or busy, not necessarily unpaired.
     try {
-      await _handshake!.future.timeout(const Duration(seconds: 6));
+      await _handshake!.future.timeout(const Duration(seconds: 10));
+    } on TimeoutException {
+      _onClose();
+      throw const RemoteConnectionTimeoutException();
     } catch (_) {
       _onClose();
       throw const RemoteNotPairedException();
@@ -102,14 +130,32 @@ class RemoteClient {
         _handshake!.complete();
       }
       switch (msg.field) {
-        case 1: // remote_configure -> reply with our configure
-          _raw(RemoteMessages.configure());
+        case 1: // remote_configure -> record features and reply with ours
+          _parseTvConfigure(payload);
+          _negotiatedFeatures = ((tvFeatures ?? 0) & RemoteMessages.featureIme) != 0
+              ? (RemoteMessages.activeFeatures | RemoteMessages.featureIme)
+              : RemoteMessages.activeFeatures;
+          _raw(RemoteMessages.configure(features: _negotiatedFeatures));
           break;
         case 2: // remote_set_active -> echo active features back
-          _raw(RemoteMessages.setActive(RemoteMessages.activeFeatures));
+          _raw(RemoteMessages.setActive(_negotiatedFeatures));
+          break;
+        case 3: // remote_error -> ignore safely if already connected
           break;
         case 8: // remote_ping_request -> ping_response
           _raw(RemoteMessages.pingResponse(msg.pingVal ?? 1));
+          break;
+        case 20: // remote_ime_key_inject
+        case 22: // remote_ime_show_request
+          if (msg.textFieldStatus != null) {
+            imeStatus = msg.textFieldStatus;
+            if (!_imeController.isClosed) _imeController.add(imeStatus);
+          }
+          break;
+        case 21: // remote_ime_batch_edit ack/update
+          if (msg.imeCounter != null && msg.imeCounter! > _imeCounter) {
+            _imeCounter = msg.imeCounter!;
+          }
           break;
         case 30: // remote_voice_begin -> session is ready
           final sid = msg.voiceSessionId ?? 0;
@@ -118,10 +164,21 @@ class RemoteClient {
           }
           break;
         default:
-          // remote_start, volume updates, ime, errors, etc. — no action.
+          // remote_start, volume updates, ime, etc. — no action.
           break;
       }
     }
+  }
+
+  void _parseTvConfigure(Uint8List payload) {
+    try {
+      final top = ProtoReader(payload).readAll();
+      final cfgBytes = top[1]?.bytes;
+      if (cfgBytes != null) {
+        final cfg = ProtoReader(cfgBytes).readAll();
+        tvFeatures = cfg[1]?.varint ?? tvFeatures;
+      }
+    } catch (_) {}
   }
 
   void _onClose() {
@@ -132,6 +189,9 @@ class RemoteClient {
     _sub = null;
     _socket?.destroy();
     _socket = null;
+    imeStatus = null;
+    _imeCounter = 0;
+    if (!_imeController.isClosed) _imeController.add(null);
     _setState(RemoteConnectionState.disconnected);
   }
 
@@ -180,6 +240,39 @@ class RemoteClient {
     }
   }
 
+  /// Replaces [replaceStart..replaceEnd] in the active TV input field via
+  /// Android TV Remote v2 IME batch edit. Returns false when no active IME
+  /// status has been reported by the TV so callers can fall back to key inject.
+  bool sendImeReplace({
+    required int replaceStart,
+    required int replaceEnd,
+    required String text,
+  }) {
+    final status = imeStatus;
+    if (_socket == null || status == null) return false;
+    final cur = status.value;
+    final s = replaceStart.clamp(0, cur.length);
+    final e = replaceEnd.clamp(s, cur.length);
+    final nextVal = cur.replaceRange(s, e, text);
+    final cursor = s + text.length;
+    _imeCounter++;
+    _raw(RemoteMessages.imeBatchEdit(
+      imeCounter: _imeCounter,
+      fieldCounter: status.counterField,
+      start: s,
+      end: e,
+      text: text,
+    ));
+    imeStatus = RemoteTextFieldStatus(
+      counterField: status.counterField,
+      value: nextVal,
+      start: cursor,
+      end: cursor,
+      label: status.label,
+    );
+    return true;
+  }
+
   /// Sends a backspace.
   void backspace() => sendKey(keyCodeDelete);
 
@@ -191,15 +284,22 @@ class RemoteClient {
   Completer<int>? _voiceBegin;
   int? _voiceSession;
 
-  /// Starts a voice session: sends KEYCODE_SEARCH, waits for the TV's
-  /// remote_voice_begin, echoes it back, and returns the session id. Throws on
-  /// timeout (TV didn't open a voice session).
+  /// Starts a voice session: sends KEYCODE_SEARCH (with KEYCODE_ASSIST fallback),
+  /// waits for the TV's remote_voice_begin, echoes it back, and returns the
+  /// session id. Throws [RemoteVoiceUnavailable] if the TV doesn't open one.
   Future<int> startVoice() async {
     if (_socket == null) throw const RemoteNotPairedException();
     _voiceBegin = Completer<int>();
-    sendKey(84); // KEYCODE_SEARCH triggers the voice session
-    final sid = await _voiceBegin!.future
-        .timeout(const Duration(seconds: 5), onTimeout: () => -1);
+    sendKey(KeyCode.search);
+    var sid = await _voiceBegin!.future
+        .timeout(const Duration(seconds: 3), onTimeout: () => -1);
+    if (sid < 0) {
+      if (_socket == null) throw const RemoteNotPairedException();
+      _voiceBegin = Completer<int>();
+      sendKey(KeyCode.assist);
+      sid = await _voiceBegin!.future
+          .timeout(const Duration(milliseconds: 2500), onTimeout: () => -1);
+    }
     if (sid < 0) {
       _voiceBegin = null;
       throw const RemoteVoiceUnavailable();
@@ -258,5 +358,6 @@ class RemoteClient {
   void dispose() {
     _onClose();
     _stateController.close();
+    _imeController.close();
   }
 }

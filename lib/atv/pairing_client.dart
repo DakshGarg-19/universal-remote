@@ -34,7 +34,7 @@ class PairingClient {
   PairingClient({
     required this.host,
     required this.cert,
-    this.clientName = 'Flutter ATV Remote',
+    this.clientName = 'NEON Remote',
   });
 
   /// Connects, presents the client cert, and runs the handshake up to the

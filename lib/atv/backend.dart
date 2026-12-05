@@ -1,5 +1,7 @@
+import 'messages.dart' show RemoteTextFieldStatus;
 import 'remote_client.dart' show RemoteConnectionState;
 
+export 'messages.dart' show RemoteTextFieldStatus;
 export 'remote_client.dart' show RemoteConnectionState, RemoteNotPairedException;
 
 /// The control protocols the app supports.
@@ -79,4 +81,16 @@ abstract class RemoteBackend {
 
   void disconnect();
   void dispose();
+}
+
+/// Optional capability for backends that support structured IME text-field
+/// synchronization (e.g. Android TV Remote v2).
+abstract interface class ImeCapableBackend {
+  RemoteTextFieldStatus? get imeStatus;
+  Stream<RemoteTextFieldStatus?> get imeStatusStream;
+  bool sendImeReplace({
+    required int replaceStart,
+    required int replaceEnd,
+    required String text,
+  });
 }

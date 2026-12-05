@@ -17,22 +17,35 @@ class ClientCertificate {
   /// Generates a fresh 2048-bit RSA keypair and a self-signed certificate.
   /// The TV does not validate the certificate contents, only that a client
   /// cert is presented and used consistently across pairing + control.
-  static ClientCertificate generate() {
+  static ClientCertificate generate({String? clientId}) {
     final pair = CryptoUtils.generateRSAKeyPair(keySize: 2048);
     final privateKey = pair.privateKey as RSAPrivateKey;
     final publicKey = pair.publicKey as RSAPublicKey;
 
+    final cn = (clientId != null && clientId.isNotEmpty)
+        ? 'neonremote-$clientId'
+        : 'neonremote';
     final dn = {
-      'CN': 'atvremote',
-      'O': 'Android TV Remote',
+      'CN': cn,
+      'O': 'NEON Remote',
       'C': 'US',
     };
+
+    // Random positive 63-bit serial number avoids cert collisions between
+    // multiple phones pairing with the same TV.
+    final rnd = Random.secure();
+    var serialBig = BigInt.zero;
+    for (var i = 0; i < 8; i++) {
+      final byte = i == 0 ? (rnd.nextInt(127) + 1) : rnd.nextInt(256);
+      serialBig = (serialBig << 8) | BigInt.from(byte);
+    }
 
     final csr = X509Utils.generateRsaCsrPem(dn, privateKey, publicKey);
     final certPem = X509Utils.generateSelfSignedCertificate(
       privateKey,
       csr,
       9125, // ~25 years
+      serialNumber: serialBig.toString(),
     );
 
     final privPem = CryptoUtils.encodeRSAPrivateKeyToPem(privateKey);

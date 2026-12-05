@@ -104,41 +104,48 @@ class AppTheme {
   }
 }
 
-/// Haptic helpers tuned per interaction type for a tactile remote feel.
-/// All calls are no-ops when [enabled] is false (user setting).
+/// Haptic helpers tuned per interaction type for a subtle, tactile remote feel.
+/// All calls are no-ops when [enabled] is false (user setting) and debounced
+/// so nested gesture handlers or fast long-press repeats never over-vibrate.
 class Haptics {
   static bool enabled = true;
+  static int _lastMs = 0;
 
-  /// Standard button press — a crisp light tap.
+  static bool _shouldFire({int minGapMs = 45}) {
+    if (!enabled) return false;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - _lastMs < minGapMs) return false;
+    _lastMs = now;
+    return true;
+  }
+
+  /// Standard button press — very light selection click.
   static void tap() {
-    if (enabled) HapticFeedback.lightImpact();
+    if (_shouldFire()) HapticFeedback.selectionClick();
   }
 
-  /// D-pad / navigation step — selection click (subtle, repeatable).
-  static void nav() {
-    if (enabled) HapticFeedback.selectionClick();
+  /// D-pad / navigation step — subtle selection click.
+  static void nav({int minGapMs = 45}) {
+    if (_shouldFire(minGapMs: minGapMs)) HapticFeedback.selectionClick();
   }
 
-  /// OK / confirm — slightly firmer.
+  /// OK / confirm — gentle light impact.
   static void confirm() {
-    if (enabled) HapticFeedback.mediumImpact();
+    if (_shouldFire()) HapticFeedback.lightImpact();
   }
 
   /// Toggle / mode switch.
   static void select() {
-    if (enabled) HapticFeedback.selectionClick();
+    if (_shouldFire()) HapticFeedback.selectionClick();
   }
 
   /// Important / destructive action.
   static void heavy() {
-    if (enabled) HapticFeedback.heavyImpact();
+    if (_shouldFire()) HapticFeedback.lightImpact();
   }
 
-  /// Power button — double pulse for a distinct feel.
-  static Future<void> power() async {
-    if (!enabled) return;
-    await HapticFeedback.mediumImpact();
-    await Future.delayed(const Duration(milliseconds: 60));
-    await HapticFeedback.lightImpact();
+  /// Power button — subtle light impact (non-blocking).
+  static void power() {
+    if (_shouldFire()) HapticFeedback.lightImpact();
   }
 }

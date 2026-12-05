@@ -5,7 +5,7 @@ import 'key_codes.dart';
 import 'remote_client.dart';
 
 /// Adapts the existing Google/Android TV [RemoteClient] to [RemoteBackend].
-class GoogleTvBackend implements RemoteBackend {
+class GoogleTvBackend implements RemoteBackend, ImeCapableBackend {
   final RemoteClient _client;
 
   GoogleTvBackend({required String host, required SecurityContext context})
@@ -40,6 +40,24 @@ class GoogleTvBackend implements RemoteBackend {
 
   @override
   void enter() => _client.enter();
+
+  @override
+  RemoteTextFieldStatus? get imeStatus => _client.imeStatus;
+
+  @override
+  Stream<RemoteTextFieldStatus?> get imeStatusStream => _client.imeStatusStream;
+
+  @override
+  bool sendImeReplace({
+    required int replaceStart,
+    required int replaceEnd,
+    required String text,
+  }) =>
+      _client.sendImeReplace(
+        replaceStart: replaceStart,
+        replaceEnd: replaceEnd,
+        text: text,
+      );
 
   // Google TV has no mouse channel; map a click to DPAD_CENTER.
   @override

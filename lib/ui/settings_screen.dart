@@ -3,13 +3,16 @@ import 'package:provider/provider.dart';
 
 import '../atv/atv_controller.dart';
 import '../i18n/strings.dart';
+import 'layout_editor_screen.dart';
+import 'layout_models.dart';
 import 'theme.dart';
 import 'widgets/aurora_background.dart';
 import 'widgets/glass.dart';
 
 /// Settings — remote layout, haptics, language, about.
 class SettingsScreen extends StatelessWidget {
-  const SettingsScreen({super.key});
+  final VoidCallback? onOpenLayoutEditor;
+  const SettingsScreen({super.key, this.onOpenLayoutEditor});
 
   @override
   Widget build(BuildContext context) {
@@ -52,18 +55,86 @@ class SettingsScreen extends StatelessWidget {
                   padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
                   children: [
                     _SectionLabel(s.remoteLayout),
-                    ...RemoteLayout.values.map((l) => Padding(
-                          padding: const EdgeInsets.only(bottom: 14),
-                          child: _LayoutCard(
-                            layout: l,
-                            selected: c.layout == l,
-                            onTap: () {
-                              Haptics.select();
-                              c.setLayout(l);
-                            },
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 14),
+                      child: _LayoutCard(
+                        layout: RemoteLayout.classic,
+                        selected: c.layout == RemoteLayout.classic,
+                        onTap: () {
+                          Haptics.select();
+                          c.setLayout(RemoteLayout.classic);
+                        },
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 14),
+                      child: _LayoutCard(
+                        layout: RemoteLayout.custom,
+                        selected: c.layout == RemoteLayout.custom,
+                        onTap: () {
+                          Haptics.select();
+                          c.setLayout(RemoteLayout.custom);
+                        },
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: _LayoutCard(
+                        layout: RemoteLayout.userCustom,
+                        selected: c.layout == RemoteLayout.userCustom,
+                        onTap: () => _openEditor(context, c),
+                      ),
+                    ),
+                    if (c.customLayouts.isNotEmpty) ...[
+                      const SizedBox(height: 4),
+                      _SectionLabel(s.savedCustomLayouts),
+                      ...c.customLayouts.map((def) => Padding(
+                            padding: const EdgeInsets.only(bottom: 10),
+                            child: _SavedCustomLayoutRow(
+                              def: def,
+                              selected: c.layout == RemoteLayout.userCustom &&
+                                  c.activeCustomLayoutId == def.id,
+                              onSelect: () {
+                                Haptics.select();
+                                c.selectCustomLayout(def.id);
+                              },
+                              onEdit: () {
+                                Haptics.select();
+                                Navigator.of(context).push(
+                                  MaterialPageRoute(
+                                    builder: (_) =>
+                                        LayoutEditorScreen(initial: def),
+                                  ),
+                                );
+                              },
+                              onDuplicate: () {
+                                Haptics.tap();
+                                c.duplicateCustomLayout(def.id);
+                              },
+                              onDelete: () {
+                                Haptics.heavy();
+                                c.deleteCustomLayout(def.id);
+                              },
+                            ),
+                          )),
+                    ],
+                    if (c.layout != RemoteLayout.classic)
+                      Align(
+                        alignment: AlignmentDirectional.centerEnd,
+                        child: TextButton.icon(
+                          onPressed: () {
+                            Haptics.select();
+                            c.resetLayoutToDefault();
+                          },
+                          icon: const Icon(Icons.restart_alt_rounded,
+                              size: 18, color: AppTheme.textMid),
+                          label: Text(
+                            s.resetToDefault,
+                            style: const TextStyle(color: AppTheme.textMid),
                           ),
-                        )),
-                    const SizedBox(height: 20),
+                        ),
+                      ),
+                    const SizedBox(height: 16),
                     _SectionLabel(s.language),
                     GlassPanel(
                       radius: AppTheme.rMd,
@@ -132,39 +203,6 @@ class SettingsScreen extends StatelessWidget {
                         ],
                       ),
                     ),
-                    const SizedBox(height: 12),
-                    GlassPanel(
-                      radius: AppTheme.rMd,
-                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              const Icon(Icons.threed_rotation_rounded,
-                                  color: AppTheme.textHi, size: 22),
-                              const SizedBox(width: 14),
-                              Expanded(
-                                child: Text(s.airMouseSpeed,
-                                    style: const TextStyle(
-                                        color: AppTheme.textHi, fontSize: 16)),
-                              ),
-                              Text('${c.mouseSensitivity.toStringAsFixed(1)}×',
-                                  style: const TextStyle(
-                                      color: AppTheme.textMid, fontSize: 13)),
-                            ],
-                          ),
-                          Slider(
-                            value: c.mouseSensitivity,
-                            min: 0.5,
-                            max: 2.0,
-                            divisions: 15,
-                            activeColor: AppTheme.accent,
-                            onChanged: (v) => c.setMouseSensitivity(v),
-                          ),
-                        ],
-                      ),
-                    ),
                     const SizedBox(height: 20),
                     _SectionLabel(s.about),
                     GlassPanel(
@@ -183,21 +221,27 @@ class SettingsScreen extends StatelessWidget {
                                 color: Colors.white, size: 24),
                           ),
                           const SizedBox(width: 14),
-                          Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              const Text('TV Remote',
-                                  style: TextStyle(
-                                      color: AppTheme.textHi,
-                                      fontSize: 16,
-                                      fontWeight: FontWeight.w700)),
-                              const SizedBox(height: 2),
-                              Text(s.appTagline,
-                                  style: const TextStyle(
-                                      color: AppTheme.textMid, fontSize: 12)),
-                            ],
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text('NEON Remote',
+                                    style: TextStyle(
+                                        color: AppTheme.textHi,
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.w700)),
+                                const SizedBox(height: 2),
+                                Text(s.appTagline,
+                                    style: const TextStyle(
+                                        color: AppTheme.textMid, fontSize: 12)),
+                                const SizedBox(height: 2),
+                                Text(s.mitAttribution,
+                                    style: const TextStyle(
+                                        color: AppTheme.textLo, fontSize: 11)),
+                              ],
+                            ),
                           ),
-                          const Spacer(),
+                          const SizedBox(width: 8),
                           Text('v${c.appVersion}',
                               style: const TextStyle(
                                   color: AppTheme.textMid, fontSize: 13)),
@@ -209,6 +253,101 @@ class SettingsScreen extends StatelessWidget {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  void _openEditor(BuildContext context, AtvController c) {
+    Haptics.select();
+    if (onOpenLayoutEditor != null) {
+      onOpenLayoutEditor!();
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => const LayoutEditorScreen()),
+    );
+  }
+}
+
+class _SavedCustomLayoutRow extends StatelessWidget {
+  final CustomLayoutDef def;
+  final bool selected;
+  final VoidCallback onSelect;
+  final VoidCallback onEdit;
+  final VoidCallback onDuplicate;
+  final VoidCallback onDelete;
+
+  const _SavedCustomLayoutRow({
+    required this.def,
+    required this.selected,
+    required this.onSelect,
+    required this.onEdit,
+    required this.onDuplicate,
+    required this.onDelete,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Pressable(
+      onTap: onSelect,
+      scale: 0.98,
+      haptic: HapticStyle.select,
+      child: GlassPanel(
+        radius: AppTheme.rMd,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        border: selected
+            ? Border.all(color: AppTheme.accent, width: 1.5)
+            : null,
+        child: Row(
+          children: [
+            Icon(
+              selected ? Icons.check_circle_rounded : Icons.grid_view_rounded,
+              color: selected ? AppTheme.accent : AppTheme.textMid,
+              size: 20,
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    def.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: AppTheme.textHi,
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  Text(
+                    '${def.items.length} controls · ${def.columns}×${def.rows}',
+                    style:
+                        const TextStyle(color: AppTheme.textMid, fontSize: 12),
+                  ),
+                ],
+              ),
+            ),
+            IconButton(
+              icon: const Icon(Icons.edit_outlined,
+                  size: 18, color: AppTheme.accent),
+              tooltip: 'Edit',
+              onPressed: onEdit,
+            ),
+            IconButton(
+              icon: const Icon(Icons.copy_rounded,
+                  size: 18, color: AppTheme.textMid),
+              tooltip: S.of(context).duplicate,
+              onPressed: onDuplicate,
+            ),
+            IconButton(
+              icon: const Icon(Icons.delete_outline_rounded,
+                  size: 18, color: AppTheme.danger),
+              tooltip: S.of(context).delete,
+              onPressed: onDelete,
+            ),
+          ],
         ),
       ),
     );
@@ -341,35 +480,6 @@ class _ThumbPainter extends CustomPainter {
     }
 
     switch (layout) {
-      case RemoteLayout.balanced:
-        bar(h * 0.12);
-        dpad(h * 0.45, w * 0.26);
-        bar(h * 0.78, n: 5);
-        bar(h * 0.93, n: 3);
-        break;
-      case RemoteLayout.minimal:
-        dpad(h * 0.42, w * 0.34);
-        bar(h * 0.85, n: 3);
-        break;
-      case RemoteLayout.touchpad:
-        // big rounded pad
-        final rect = RRect.fromRectAndRadius(
-          Rect.fromLTWH(2, 2, w - 4, h * 0.62),
-          const Radius.circular(6),
-        );
-        canvas.drawRRect(
-            rect,
-            Paint()
-              ..color = accent.withValues(alpha: 0.25)
-              ..style = PaintingStyle.fill);
-        canvas.drawRRect(
-            rect,
-            Paint()
-              ..color = accent
-              ..style = PaintingStyle.stroke
-              ..strokeWidth = 1.5);
-        bar(h * 0.85, n: 5);
-        break;
       case RemoteLayout.classic:
         // top row, centered dpad, and two side columns (VOL/CH)
         bar(h * 0.12);
@@ -379,7 +489,8 @@ class _ThumbPainter extends CustomPainter {
           ..style = PaintingStyle.stroke
           ..strokeWidth = 1.5;
         canvas.drawRRect(
-            RRect.fromRectAndRadius(Rect.fromLTWH(3, h * 0.72, w * 0.22, h * 0.24),
+            RRect.fromRectAndRadius(
+                Rect.fromLTWH(3, h * 0.72, w * 0.22, h * 0.24),
                 const Radius.circular(3)),
             side);
         canvas.drawRRect(
@@ -388,6 +499,43 @@ class _ThumbPainter extends CustomPainter {
                 const Radius.circular(3)),
             side);
         bar(h * 0.84, n: 1);
+        break;
+      case RemoteLayout.custom:
+        // top row (3), centered dpad, left Home+Apps, right VOL pill
+        bar(h * 0.12, n: 3);
+        dpad(h * 0.45, w * 0.22);
+        canvas.drawCircle(Offset(w * 0.18, h * 0.76), 3.0, hi);
+        canvas.drawCircle(Offset(w * 0.18, h * 0.90), 3.0, hi);
+        final vol = Paint()
+          ..color = accent.withValues(alpha: 0.65)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.6;
+        canvas.drawRRect(
+            RRect.fromRectAndRadius(
+                Rect.fromLTWH(w - w * 0.24 - 3, h * 0.70, w * 0.24, h * 0.26),
+                const Radius.circular(4)),
+            vol);
+        bar(h * 0.83, n: 1);
+        break;
+      case RemoteLayout.userCustom:
+        final gridPaint = Paint()
+          ..color = accent.withValues(alpha: 0.45)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.2;
+        for (var r = 0; r < 3; r++) {
+          for (var c = 0; c < 2; c++) {
+            canvas.drawRRect(
+                RRect.fromRectAndRadius(
+                    Rect.fromLTWH(
+                      6 + c * (w * 0.42),
+                      10 + r * (h * 0.25),
+                      w * 0.34,
+                      h * 0.18,
+                    ),
+                    const Radius.circular(3)),
+                gridPaint);
+          }
+        }
         break;
     }
   }
@@ -398,17 +546,15 @@ class _ThumbPainter extends CustomPainter {
 }
 
 String _label(S s, RemoteLayout l) => switch (l) {
-      RemoteLayout.balanced => s.layoutBalanced,
-      RemoteLayout.minimal => s.layoutMinimal,
-      RemoteLayout.touchpad => s.layoutTouchpad,
       RemoteLayout.classic => s.layoutClassic,
+      RemoteLayout.custom => s.layoutCustom,
+      RemoteLayout.userCustom => s.layoutCreateYourOwn,
     };
 
 String _desc(S s, RemoteLayout l) => switch (l) {
-      RemoteLayout.balanced => s.layoutBalancedDesc,
-      RemoteLayout.minimal => s.layoutMinimalDesc,
-      RemoteLayout.touchpad => s.layoutTouchpadDesc,
       RemoteLayout.classic => s.layoutClassicDesc,
+      RemoteLayout.custom => s.layoutCustomDesc,
+      RemoteLayout.userCustom => s.layoutCreateYourOwnDesc,
     };
 
 /// Uppercase section header used between settings groups.

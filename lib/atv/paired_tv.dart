@@ -42,6 +42,8 @@ class PairedTv {
 
   ClientCertificate get cert => ClientCertificate(keyPem, certPem);
 
+  bool get hasCertificate => certPem.isNotEmpty && keyPem.isNotEmpty;
+
   /// Secure-storage key. Prefers the stable device id (survives IP changes);
   /// falls back to protocol+host for manually-entered TVs with no device id.
   String get id => deviceId.isNotEmpty

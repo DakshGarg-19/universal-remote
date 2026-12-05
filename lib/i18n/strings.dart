@@ -164,14 +164,20 @@ class S {
   String get next => _t('next');
   String get getStarted => _t('get_started');
   String get skip => _t('skip');
-  String get layoutBalanced => _t('layout_balanced');
-  String get layoutMinimal => _t('layout_minimal');
-  String get layoutTouchpad => _t('layout_touchpad');
   String get layoutClassic => _t('layout_classic');
-  String get layoutBalancedDesc => _t('layout_balanced_desc');
-  String get layoutMinimalDesc => _t('layout_minimal_desc');
-  String get layoutTouchpadDesc => _t('layout_touchpad_desc');
+  String get layoutCustom => _t('layout_custom');
+  String get layoutCreateYourOwn => _t('layout_create_own');
   String get layoutClassicDesc => _t('layout_classic_desc');
+  String get layoutCustomDesc => _t('layout_custom_desc');
+  String get layoutCreateYourOwnDesc => _t('layout_create_own_desc');
+  String get resetToDefault => _t('reset_to_default');
+  String get textInput => _t('text_input');
+  String get quickAccess => _t('quick_access');
+  String get tvApps => _t('tv_apps');
+  String get savedCustomLayouts => _t('saved_custom_layouts');
+  String get duplicate => _t('duplicate');
+  String get openEditor => _t('open_editor');
+  String get mitAttribution => _t('mit_attribution');
   String get guide => _t('guide');
   String get input => _t('input');
   String get menu => _t('menu');
@@ -326,7 +332,8 @@ const Map<String, String> _en = {
   'air_mouse_speed': 'Air mouse speed',
   'about': 'About',
   'language': 'Language',
-  'app_tagline': 'Universal — Android TV & Smart Board',
+  'app_tagline': 'Ad-free Android TV remote',
+  'mit_attribution': 'Based on Universal Remote (MIT License)',
   'ob_discover_title': 'Auto-discovery',
   'ob_discover_body':
       'The app finds your TV automatically on the same Wi-Fi — no setup.',
@@ -342,14 +349,22 @@ const Map<String, String> _en = {
   'next': 'Next',
   'get_started': 'Get started',
   'skip': 'Skip',
-  'layout_balanced': 'Balanced',
-  'layout_minimal': 'Minimal',
-  'layout_touchpad': 'Touchpad',
   'layout_classic': 'Classic',
-  'layout_balanced_desc': 'Full controls: D-pad, media, volume & channels',
-  'layout_minimal_desc': 'Just the essentials — big D-pad & volume',
-  'layout_touchpad_desc': 'Large swipe pad with a compact button row',
-  'layout_classic_desc': 'TV-style: D-pad with corner keys, side VOL & CH',
+  'layout_custom': 'Custom',
+  'layout_create_own': 'Create Your Own',
+  'layout_classic_desc':
+      'Original TV-style: circular D-pad, side VOL & CH',
+  'layout_custom_desc':
+      'Right-handed ergonomic: Home & TV Apps left, VOL right',
+  'layout_create_own_desc':
+      'Visual drag-and-drop grid builder with custom buttons',
+  'reset_to_default': 'Reset to default layout',
+  'text_input': 'Text Input',
+  'quick_access': 'TV Apps',
+  'tv_apps': 'TV Apps Quick Access',
+  'saved_custom_layouts': 'Your saved layouts',
+  'duplicate': 'Duplicate',
+  'open_editor': 'Open Layout Editor',
   'guide': 'Guide',
   'input': 'Input',
   'menu': 'Menu',
@@ -494,7 +509,8 @@ const Map<String, String> _ar = {
   'air_mouse_speed': 'سرعة ماوس الجو',
   'about': 'حول التطبيق',
   'language': 'اللغة',
-  'app_tagline': 'ريموت عالمي — Android TV والسبورة الذكية',
+  'app_tagline': 'ريموت Android TV خالٍ من الإعلانات',
+  'mit_attribution': 'مبني على Universal Remote (رخصة MIT)',
   'ob_discover_title': 'اكتشاف تلقائي',
   'ob_discover_body':
       'يعثر التطبيق على تلفزيونك تلقائيًا على نفس شبكة الواي فاي — بدون إعداد.',
@@ -510,14 +526,22 @@ const Map<String, String> _ar = {
   'next': 'التالي',
   'get_started': 'ابدأ',
   'skip': 'تخطّي',
-  'layout_balanced': 'متوازن',
-  'layout_minimal': 'مبسّط',
-  'layout_touchpad': 'لوحة لمس',
   'layout_classic': 'كلاسيكي',
-  'layout_balanced_desc': 'تحكم كامل: لوحة اتجاهات، وسائط، صوت وقنوات',
-  'layout_minimal_desc': 'الأساسيات فقط — لوحة اتجاهات كبيرة وصوت',
-  'layout_touchpad_desc': 'لوحة لمس كبيرة مع صف أزرار مدمج',
-  'layout_classic_desc': 'نمط التلفزيون: لوحة اتجاهات بأزرار جانبية وصوت وقنوات',
+  'layout_custom': 'مخصّص',
+  'layout_create_own': 'أنشئ تخطيطك',
+  'layout_classic_desc':
+      'النمط الأصلي: لوحة اتجاهات دائرية، صوت وقنوات على الجانبين',
+  'layout_custom_desc':
+      'مريح لليد اليمنى: الرئيسية وتطبيقات التلفزيون يسارًا، الصوت يمينًا',
+  'layout_create_own_desc':
+      'محرر شبكة بالسحب والإفلات مع أزرار مخصصة',
+  'reset_to_default': 'إعادة إلى التخطيط الافتراضي',
+  'text_input': 'إدخال النص',
+  'quick_access': 'تطبيقات التلفزيون',
+  'tv_apps': 'الوصول السريع لتطبيقات التلفزيون',
+  'saved_custom_layouts': 'تخطيطاتك المحفوظة',
+  'duplicate': 'نسخ',
+  'open_editor': 'فتح محرر التخطيط',
   'guide': 'الدليل',
   'input': 'المصدر',
   'menu': 'القائمة',

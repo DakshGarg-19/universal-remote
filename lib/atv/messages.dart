@@ -129,6 +129,7 @@ class RemoteMessages {
   /// The feature bitmask we advertise (matches the reference client):
   /// PING(2) | KEY(4) | VOICE(8) | POWER(32) | VOLUME(64) | APP_LINK(512) = 622.
   static const int activeFeatures = 2 | 4 | 8 | 32 | 64 | 512; // 622
+  static const int featureIme = 16;
 
   /// remote_configure (1):
   ///   RemoteConfigure { code1=1, device_info=2 RemoteDeviceInfo }
@@ -139,14 +140,14 @@ class RemoteMessages {
   /// unknown1/unknown2/package_name/app_version (no model/vendor) — exactly
   /// like the reference client, or the TV rejects it with remote_error and
   /// closes the socket.
-  static Uint8List configure() {
+  static Uint8List configure({int features = activeFeatures}) {
     final deviceInfo = ProtoWriter()
       ..writeInt(3, 1) // unknown1
       ..writeString(4, '1') // unknown2
       ..writeString(5, 'atvremote') // package_name
       ..writeString(6, '1.0.0'); // app_version
     final configure = ProtoWriter()
-      ..writeInt(1, activeFeatures)
+      ..writeInt(1, features)
       ..writeMessage(2, deviceInfo);
     final msg = ProtoWriter()..writeMessage(1, configure);
     return msg.toBytes();
@@ -184,6 +185,33 @@ class RemoteMessages {
     return msg.toBytes();
   }
 
+  /// remote_ime_batch_edit (21):
+  ///   RemoteImeBatchEdit { ime_counter=1, field_counter=2, edit_info=3 }
+  ///   RemoteEditInfo { insert=1, text_field_status=2 RemoteImeObject }
+  ///   RemoteImeObject { start=1, end=2, value=3 }
+  static Uint8List imeBatchEdit({
+    required int imeCounter,
+    required int fieldCounter,
+    required int start,
+    required int end,
+    required String text,
+    int insertType = 1,
+  }) {
+    final imeObject = ProtoWriter()
+      ..writeInt(1, start)
+      ..writeInt(2, end)
+      ..writeString(3, text);
+    final editInfo = ProtoWriter()
+      ..writeInt(1, insertType)
+      ..writeMessage(2, imeObject);
+    final batch = ProtoWriter()
+      ..writeInt(1, imeCounter)
+      ..writeInt(2, fieldCounter)
+      ..writeMessage(3, editInfo);
+    final msg = ProtoWriter()..writeMessage(21, batch);
+    return msg.toBytes();
+  }
+
   /// remote_voice_begin (30): RemoteVoiceBegin { session_id=1 }
   static Uint8List voiceBegin(int sessionId) {
     final vb = ProtoWriter()..writeInt(1, sessionId);
@@ -208,20 +236,60 @@ class RemoteMessages {
   }
 }
 
+/// Decoded state of an active Android TV input field (RemoteTextFieldStatus).
+class RemoteTextFieldStatus {
+  final int counterField;
+  final String value;
+  final int start;
+  final int end;
+  final String label;
+
+  const RemoteTextFieldStatus({
+    required this.counterField,
+    required this.value,
+    this.start = 0,
+    this.end = 0,
+    this.label = '',
+  });
+
+  static RemoteTextFieldStatus parse(Uint8List bytes) {
+    final inner = ProtoReader(bytes).readAll();
+    final valueBytes = inner[2]?.bytes;
+    final labelBytes = inner[6]?.bytes;
+    return RemoteTextFieldStatus(
+      counterField: inner[1]?.varint ?? 0,
+      value: valueBytes != null ? decodeUtf8(valueBytes) : '',
+      start: inner[3]?.varint ?? 0,
+      end: inner[4]?.varint ?? 0,
+      label: labelBytes != null ? decodeUtf8(labelBytes) : '',
+    );
+  }
+}
+
 /// Identifies which top-level field an incoming remote message carries,
 /// so the client can react (ping -> pong, configure -> set_active, etc.).
 class RemoteIncoming {
   final int field; // top-level field number present
   final int? pingVal; // val1 of ping request, if any
   final int? voiceSessionId; // session_id of remote_voice_begin (field 30)
+  final RemoteTextFieldStatus? textFieldStatus;
+  final int? imeCounter;
 
-  RemoteIncoming(this.field, {this.pingVal, this.voiceSessionId});
+  RemoteIncoming(
+    this.field, {
+    this.pingVal,
+    this.voiceSessionId,
+    this.textFieldStatus,
+    this.imeCounter,
+  });
 
   static RemoteIncoming parse(Uint8List bytes) {
     final reader = ProtoReader(bytes);
     int field = 0;
     int? pingVal;
     int? voiceSessionId;
+    RemoteTextFieldStatus? textFieldStatus;
+    int? imeCounter;
     while (reader.hasMore) {
       final f = reader.readField();
       field = f.number;
@@ -229,12 +297,36 @@ class RemoteIncoming {
         // remote_ping_request { val1 = 1 }
         final inner = ProtoReader(f.bytes!).readAll();
         pingVal = inner[1]?.varint ?? 1;
+      } else if (f.number == 20 && f.bytes != null) {
+        // remote_ime_key_inject { app_info=1, text_field_status=2 }
+        final inner = ProtoReader(f.bytes!).readAll();
+        final statusBytes = inner[2]?.bytes;
+        if (statusBytes != null) {
+          textFieldStatus = RemoteTextFieldStatus.parse(statusBytes);
+        }
+      } else if (f.number == 21 && f.bytes != null) {
+        // remote_ime_batch_edit { ime_counter=1, field_counter=2 }
+        final inner = ProtoReader(f.bytes!).readAll();
+        imeCounter = inner[1]?.varint;
+      } else if (f.number == 22 && f.bytes != null) {
+        // remote_ime_show_request { remote_text_field_status=2 (or 1) }
+        final inner = ProtoReader(f.bytes!).readAll();
+        final statusBytes = inner[2]?.bytes ?? inner[1]?.bytes;
+        if (statusBytes != null) {
+          textFieldStatus = RemoteTextFieldStatus.parse(statusBytes);
+        }
       } else if (f.number == 30 && f.bytes != null) {
         // remote_voice_begin { session_id = 1 }
         final inner = ProtoReader(f.bytes!).readAll();
         voiceSessionId = inner[1]?.varint ?? 0;
       }
     }
-    return RemoteIncoming(field, pingVal: pingVal, voiceSessionId: voiceSessionId);
+    return RemoteIncoming(
+      field,
+      pingVal: pingVal,
+      voiceSessionId: voiceSessionId,
+      textFieldStatus: textFieldStatus,
+      imeCounter: imeCounter,
+    );
   }
 }

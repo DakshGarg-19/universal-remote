@@ -31,33 +31,34 @@ class _HoldRepeatState extends State<HoldRepeat> {
   Timer? _initial;
   Timer? _repeat;
 
-  void _fire() {
+  void _fire({required bool isRepeat}) {
+    final minGap = isRepeat ? 360 : 45;
     switch (widget.haptic) {
       case HapticStyle.none:
         break;
       case HapticStyle.tap:
-        Haptics.tap();
+        if (!isRepeat) Haptics.tap();
         break;
       case HapticStyle.nav:
-        Haptics.nav();
+        Haptics.nav(minGapMs: minGap);
         break;
       case HapticStyle.select:
-        Haptics.select();
+        if (!isRepeat) Haptics.select();
         break;
       case HapticStyle.confirm:
-        Haptics.confirm();
+        if (!isRepeat) Haptics.confirm();
         break;
       case HapticStyle.power:
-        Haptics.power();
+        if (!isRepeat) Haptics.power();
         break;
     }
     widget.onTrigger();
   }
 
   void _down() {
-    _fire(); // immediate
+    _fire(isRepeat: false); // immediate
     _initial = Timer(widget.initialDelay, () {
-      _repeat = Timer.periodic(widget.interval, (_) => _fire());
+      _repeat = Timer.periodic(widget.interval, (_) => _fire(isRepeat: true));
     });
   }
 
