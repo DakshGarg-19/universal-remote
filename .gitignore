@@ -55,3 +55,20 @@ android/key.properties
 
 # Editor settings
 .vscode/
+# Widget Preview related
+.widget_preview/
+
+# Gradle / Android build outputs and local config
+/android/build/
+**/local.properties
+*.apk
+*.aab
+
+# Additional signing / environment secrets
+**/*.p12
+**/*.pfx
+.env
+.env.*
+
+# DevTools local state
+devtools_options.yaml
