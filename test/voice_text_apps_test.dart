@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:atv_remote/appliances/appliance_controller.dart';
 import 'package:atv_remote/atv/atv_controller.dart';
 import 'package:atv_remote/atv/backend.dart';
+import 'package:atv_remote/atv/diagnostics.dart';
 import 'package:atv_remote/atv/messages.dart';
 import 'package:atv_remote/atv/on_device_speech.dart';
 import 'package:atv_remote/atv/paired_tv.dart';
@@ -62,6 +63,8 @@ Future<AtvController> _connectedController({
     backendFactory: (_) => backend,
     mic: mic,
     speech: speech,
+    keySyncDelay: Duration.zero,
+    holdReleaseTailDelay: Duration.zero,
   );
   await c.load();
   await c.connect();
@@ -77,7 +80,11 @@ class _FakeMic extends VoiceMic {
   Future<bool> ensurePermission() async => granted;
 
   @override
-  Future<void> start(void Function(Uint8List pcm) onChunk) async {
+  Future<void> start(
+    void Function(Uint8List pcm) onChunk, {
+    int sampleRate = 8000,
+    void Function(Object error)? onError,
+  }) async {
     started = true;
     _onChunk = onChunk;
   }
@@ -159,9 +166,11 @@ class _FakeSpeech extends OnDeviceSpeech {
   void dispose() {}
 }
 
-class _FakeControlBackend implements RemoteBackend, ImeCapableBackend {
+class _FakeControlBackend
+    implements RemoteBackend, ImeCapableBackend, VoiceSessionBackend {
   final _stateCtrl = StreamController<RemoteConnectionState>.broadcast();
   final _imeCtrl = StreamController<RemoteTextFieldStatus?>.broadcast();
+  final _voiceEventCtrl = StreamController<RemoteVoiceEvent>.broadcast();
   RemoteConnectionState _state = RemoteConnectionState.disconnected;
   RemoteTextFieldStatus? _ime;
 
@@ -169,10 +178,14 @@ class _FakeControlBackend implements RemoteBackend, ImeCapableBackend {
   final List<String> texts = [];
   final List<String> launchedUris = [];
   final List<(int, int, String)> imeReplacements = [];
+  final List<int> acceptedVoiceSessions = [];
+  final List<int> rejectedVoiceSessions = [];
   int backspaces = 0;
+  int enters = 0;
   bool voiceSupported = true;
   bool voiceOpen = false;
   int voiceChunks = 0;
+  int _activeSampleRate = 8000;
 
   @override
   RemoteProtocol get protocol => RemoteProtocol.googleTv;
@@ -192,9 +205,27 @@ class _FakeControlBackend implements RemoteBackend, ImeCapableBackend {
   @override
   Stream<RemoteTextFieldStatus?> get imeStatusStream => _imeCtrl.stream;
 
+  @override
+  Stream<RemoteVoiceEvent> get voiceEventStream => _voiceEventCtrl.stream;
+
+  @override
+  int get activeVoiceSampleRate => _activeSampleRate;
+
   void pushImeStatus(RemoteTextFieldStatus? s) {
     _ime = s;
     _imeCtrl.add(s);
+  }
+
+  void pushPassiveVoiceBegin(int sessionId, {int sampleRate = 8000}) {
+    _activeSampleRate = sampleRate;
+    _voiceEventCtrl.add(
+      RemoteVoiceBeginEvent(sessionId: sessionId, sampleRate: sampleRate),
+    );
+  }
+
+  void pushVoiceEnd(int sessionId) {
+    voiceOpen = false;
+    _voiceEventCtrl.add(RemoteVoiceEndEvent(sessionId: sessionId));
   }
 
   void pushDisconnect() {
@@ -223,7 +254,20 @@ class _FakeControlBackend implements RemoteBackend, ImeCapableBackend {
   void backspace() => backspaces++;
 
   @override
-  void enter() {}
+  void enter() => enters++;
+
+  @override
+  void acceptVoiceSession(int sessionId, {int sampleRate = 8000}) {
+    _activeSampleRate = sampleRate;
+    acceptedVoiceSessions.add(sessionId);
+    voiceOpen = true;
+  }
+
+  @override
+  void rejectVoiceSession(int sessionId) {
+    rejectedVoiceSessions.add(sessionId);
+    voiceOpen = false;
+  }
 
   @override
   bool sendImeReplace({
@@ -231,6 +275,9 @@ class _FakeControlBackend implements RemoteBackend, ImeCapableBackend {
     required int replaceEnd,
     required String text,
   }) {
+    if (throwOnImeReplace) {
+      throw StateError('Simulated IME send failure');
+    }
     if (_ime == null) return false;
     imeReplacements.add((replaceStart, replaceEnd, text));
     final cur = _ime!.value;
@@ -242,9 +289,20 @@ class _FakeControlBackend implements RemoteBackend, ImeCapableBackend {
       value: next,
       start: s + text.length,
       end: s + text.length,
+      int5: _ime!.int5,
       label: _ime!.label,
+      imeCounter: _ime!.imeCounter,
+      appPackage: _ime!.appPackage,
     );
     return true;
+  }
+
+  bool throwOnImeReplace = false;
+
+  @override
+  void invalidateIme() {
+    _ime = null;
+    _imeCtrl.add(null);
   }
 
   @override
@@ -273,12 +331,15 @@ class _FakeControlBackend implements RemoteBackend, ImeCapableBackend {
   void dispose() {
     _stateCtrl.close();
     _imeCtrl.close();
+    _voiceEventCtrl.close();
   }
 }
 
 class _MicGestureSpyController extends AtvController {
-  int modeACalls = 0;
-  int modeBCalls = 0;
+  int tapCalls = 0;
+  int holdStartCalls = 0;
+  int holdEndCalls = 0;
+  int phoneDictationCalls = 0;
   final PairedTv _tv = const PairedTv(
     host: '192.168.1.42',
     name: 'Acer TV',
@@ -308,22 +369,29 @@ class _MicGestureSpyController extends AtvController {
 
   @override
   Future<bool> toggleNativeVoice() async {
-    modeACalls++;
+    tapCalls++;
     return true;
+  }
+
+  @override
+  Future<bool> startHoldVoice() async {
+    holdStartCalls++;
+    voiceMode = VoiceMode.activeHold;
+    notifyListeners();
+    return true;
+  }
+
+  @override
+  Future<void> endHoldVoice() async {
+    holdEndCalls++;
+    voiceMode = VoiceMode.idle;
+    notifyListeners();
   }
 
   @override
   Future<bool> startPhoneDictation() async {
-    modeBCalls++;
-    voiceMode = VoiceMode.phoneDictation;
-    notifyListeners();
+    phoneDictationCalls++;
     return true;
-  }
-
-  @override
-  Future<void> finishPhoneDictation() async {
-    voiceMode = VoiceMode.idle;
-    notifyListeners();
   }
 }
 
@@ -380,12 +448,12 @@ void main() {
       expect(decodeUtf8(obj[3]!.bytes!), 'dogs');
     });
 
-    test('syncTextInput avoids duplicate text with IME and falls back cleanly',
+    test('syncTextInput avoids duplicate text with IME and handles edit/delete/replace/coalescing',
         () async {
       final backend = _FakeControlBackend();
       final c = await _connectedController(backend: backend);
 
-      // With active IME status, syncTextInput uses imeBatchEdit
+      // With active IME status, syncTextInput/updateTextInput replaces cleanly via imeBatchEdit.
       backend.pushImeStatus(const RemoteTextFieldStatus(
         counterField: 2,
         value: 'ab',
@@ -394,21 +462,199 @@ void main() {
       ));
       await Future<void>.delayed(Duration.zero);
 
-      c.syncTextInput(previous: 'ab', current: 'abc');
+      await c.updateTextInput('abc');
       expect(backend.imeReplacements, [(0, 2, 'abc')]);
       expect(backend.texts, isEmpty);
 
-      // Without IME status, minimal diff only sends newly added/deleted suffix
+      // Backspacing & full replacement via IME works reliably (including Unicode & punctuation).
+      await c.updateTextInput('ab');
+      await c.updateTextInput('Café 4K!');
+      await c.clearTextInput();
+      expect(backend.imeReplacements, [
+        (0, 2, 'abc'),
+        (0, 3, 'ab'),
+        (0, 2, 'Café 4K!'),
+        (0, 8, ''),
+      ]);
+
+      // Without IME status (e.g. YouTube Cobalt search), diff only deletes changed tail
+      // and types new suffix, keeping authoritative textInputValue across edits.
       backend.pushImeStatus(null);
       await Future<void>.delayed(Duration.zero);
-      c.syncTextInput(previous: 'hello', current: 'help');
-      expect(backend.backspaces, 2);
-      expect(backend.texts, ['p']);
+      await c.updateTextInput('hello');
+      expect(backend.texts.join(), 'hello');
+      backend.texts.clear();
+
+      await c.updateTextInput('help');
+      expect(backend.backspaces, 2); // 'lo' removed
+      expect(backend.texts.join(), 'p');
+
+      // Connection loss mid-edit keeps local text intact without throwing.
+      backend.pushDisconnect();
+      await Future<void>.delayed(Duration.zero);
+      await c.updateTextInput('offline edit');
+      expect(c.textInputValue, 'offline edit');
       c.dispose();
+    });
+
+    test('rapid successive text edits coalesce without sending stale intermediate text',
+        () async {
+      final backend = _FakeControlBackend();
+      final secrets = _MemSecrets();
+      const tv = PairedTv(
+        host: '192.168.1.42',
+        name: 'Acer TV',
+        lastUsed: 1000,
+        protocol: RemoteProtocol.googleTv,
+        deviceId: 'mdns:AcerTV',
+        certPem: 'CERT',
+        keyPem: 'KEY',
+      );
+      SharedPreferences.setMockInitialValues({
+        'atv_paired_tvs': PairedTv.encodeList([tv]),
+      });
+      await secrets.write(tv.id, tv.secrets);
+      final c = AtvController(
+        secrets: secrets,
+        backendFactory: (_) => backend,
+        keySyncDelay: const Duration(milliseconds: 5),
+      );
+      await c.load();
+      await c.connect();
+
+      // Fire rapid sequence without awaiting each step.
+      c.updateTextInput('a');
+      c.updateTextInput('abc');
+      await c.updateTextInput('final');
+
+      expect(c.textInputValue, 'final');
+      expect(backend.texts.last, isNotEmpty);
+      // After coalesced sync finishes, syncing 'final' -> 'final!' needs 0 backspaces and 1 '!'.
+      backend.backspaces = 0;
+      backend.texts.clear();
+      await c.updateTextInput('final!');
+      expect(backend.backspaces, 0);
+      c.dispose();
+    });
+
+    test('RemoteIncoming parses passive voice begin/config and end events', () {
+      final cfg = ProtoWriter()..writeInt(1, 16000);
+      final begin = ProtoWriter()
+        ..writeInt(1, 14)
+        ..writeString(2, 'com.google.android.youtube.tv')
+        ..writeMessage(3, cfg);
+      final beginMsg = ProtoWriter()..writeMessage(30, begin);
+      final parsedBegin = RemoteIncoming.parse(beginMsg.toBytes());
+      expect(parsedBegin.field, 30);
+      expect(parsedBegin.voiceSessionId, 14);
+      expect(parsedBegin.voicePackageName, 'com.google.android.youtube.tv');
+      expect(parsedBegin.voiceSampleRate, 16000);
+
+      final end = ProtoWriter()..writeInt(1, 14);
+      final endMsg = ProtoWriter()..writeMessage(32, end);
+      final parsedEnd = RemoteIncoming.parse(endMsg.toBytes());
+      expect(parsedEnd.field, 32);
+      expect(parsedEnd.voiceEndSessionId, 14);
     });
   });
 
   group('Dual-mode voice', () {
+    test('Passive TV search voice auto-accepts, streams PCM, and closes on TV end',
+        () async {
+      final mic = _FakeMic();
+      final speech = _FakeSpeech();
+      final backend = _FakeControlBackend();
+      final c = await _connectedController(
+        backend: backend,
+        mic: mic,
+        speech: speech,
+      );
+
+      backend.pushPassiveVoiceBegin(9, sampleRate: 8000);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(c.voiceMode, VoiceMode.passiveTv);
+      expect(backend.acceptedVoiceSessions, [9]);
+      expect(mic.started, isTrue);
+
+      mic.emitSpeech();
+      expect(backend.voiceChunks, 1);
+
+      backend.pushVoiceEnd(9);
+      await Future<void>.delayed(Duration.zero);
+      expect(c.voiceMode, VoiceMode.idle);
+      expect(mic.started, isFalse);
+      c.dispose();
+    });
+
+    test('Passive voice permission denial rejects session and recovers when granted',
+        () async {
+      final mic = _FakeMic()..granted = false;
+      final backend = _FakeControlBackend();
+      final c = await _connectedController(backend: backend, mic: mic);
+
+      backend.pushPassiveVoiceBegin(21);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(backend.rejectedVoiceSessions, [21]);
+      expect(c.voiceMode, VoiceMode.idle);
+      expect(c.lastError, contains('permission'));
+
+      mic.granted = true;
+      backend.pushPassiveVoiceBegin(22);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(backend.acceptedVoiceSessions, [22]);
+      expect(c.voiceMode, VoiceMode.passiveTv);
+      c.dispose();
+    });
+
+    test('Active Hold-to-Speak streams continuously while held and ends cleanly on release',
+        () async {
+      final mic = _FakeMic();
+      final speech = _FakeSpeech();
+      final backend = _FakeControlBackend();
+      final c = await _connectedController(
+        backend: backend,
+        mic: mic,
+        speech: speech,
+      );
+
+      final ok = await c.startHoldVoice();
+      expect(ok, isTrue);
+      expect(c.voiceMode, VoiceMode.activeHold);
+      expect(backend.voiceOpen, isTrue);
+      expect(mic.started, isTrue);
+      expect(speech.started, isFalse); // Never replaced by phone STT
+
+      // Concurrent startHoldVoice / startVoice does not create duplicate sessions.
+      expect(await c.startHoldVoice(), isFalse);
+
+      mic.emitSpeech();
+      expect(backend.voiceChunks, 1);
+
+      await c.endHoldVoice();
+      expect(c.voiceMode, VoiceMode.idle);
+      expect(backend.voiceOpen, isFalse);
+      expect(mic.started, isFalse);
+      c.dispose();
+    });
+
+    test('Connection interruption stops active voice session gracefully', () async {
+      final mic = _FakeMic();
+      final backend = _FakeControlBackend();
+      final c = await _connectedController(backend: backend, mic: mic);
+
+      await c.startHoldVoice();
+      expect(c.voiceMode, VoiceMode.activeHold);
+
+      backend.pushDisconnect();
+      await Future<void>.delayed(Duration.zero);
+      expect(c.voiceMode, VoiceMode.idle);
+      expect(mic.started, isFalse);
+      c.dispose();
+    });
+
     test('Mode A tap starts native TV voice, streams PCM, and toggles off',
         () async {
       final mic = _FakeMic();
@@ -438,7 +684,7 @@ void main() {
       c.dispose();
     });
 
-    test('Mode B hold dictates locally and inserts final transcript once',
+    test('On-device dictation updates editable text field (Append & Replace) for manual correction',
         () async {
       final mic = _FakeMic();
       final speech = _FakeSpeech(available: true);
@@ -471,8 +717,20 @@ void main() {
       expect(speech.stopped, isTrue);
       speech.emitFinal('movies 2026');
 
-      expect(backend.imeReplacements, [(6, 6, ' movies 2026')]);
+      expect(c.textInputValue, 'sci fi movies 2026');
+      expect(backend.imeReplacements.last, (0, 6, 'sci fi movies 2026'));
       expect(c.voiceMode, VoiceMode.idle);
+
+      // Manual correction after dictation + submit.
+      await c.updateTextInput('sci fi movies');
+      await c.submitTextInput();
+      expect(c.textInputValue, 'sci fi movies');
+      expect(backend.enters, 1);
+
+      // Replace mode replaces existing text cleanly when dictating again.
+      c.setDictationReplaceMode(true);
+      await c.applyDictatedText('interstellar');
+      expect(c.textInputValue, 'interstellar');
       c.dispose();
     });
 
@@ -494,7 +752,7 @@ void main() {
       c.dispose();
     });
 
-    testWidgets('Mic gesture cleanly separates Tap (Mode A) from Hold (Mode B)',
+    testWidgets('Mic gesture triggers native TV tap or hold-to-speak without phone STT',
         (tester) async {
       tester.view.physicalSize = const Size(1080, 2340);
       tester.view.devicePixelRatio = 3.0;
@@ -520,13 +778,155 @@ void main() {
       final micFinder = find.byIcon(Icons.mic_none_rounded);
       await tester.tap(micFinder);
       await tester.pump();
-      expect(spy.modeACalls, 1);
-      expect(spy.modeBCalls, 0);
+      expect(spy.tapCalls, 1);
+      expect(spy.holdStartCalls, 0);
+      expect(spy.phoneDictationCalls, 0);
 
       await tester.longPress(micFinder);
       await tester.pump();
-      expect(spy.modeACalls, 1); // Tap did NOT fire on hold release
-      expect(spy.modeBCalls, 1);
+      expect(spy.tapCalls, 1);
+      expect(spy.holdStartCalls, 1);
+      expect(spy.holdEndCalls, 1);
+      expect(spy.phoneDictationCalls, 0);
+    });
+
+    test('multiple passive voice sessions succeed and ignore stale session end',
+        () async {
+      final mic = _FakeMic();
+      final backend = _FakeControlBackend();
+      final c = await _connectedController(backend: backend, mic: mic);
+
+      for (var sid = 10; sid <= 12; sid++) {
+        backend.pushPassiveVoiceBegin(sid, sampleRate: 8000);
+        await Future<void>.delayed(Duration.zero);
+        expect(c.voiceMode, VoiceMode.passiveTv);
+        expect(backend.acceptedVoiceSessions, contains(sid));
+        mic.emitSpeech();
+
+        // Stale end from previous sid must NOT abort current sid.
+        if (sid > 10) {
+          backend.pushVoiceEnd(sid - 1);
+          await Future<void>.delayed(Duration.zero);
+          expect(c.voiceMode, VoiceMode.passiveTv);
+        }
+
+        backend.pushVoiceEnd(sid);
+        await Future<void>.delayed(Duration.zero);
+        expect(c.voiceMode, VoiceMode.idle);
+      }
+      expect(backend.acceptedVoiceSessions, [10, 11, 12]);
+      expect(backend.voiceChunks, 3);
+      c.dispose();
+    });
+
+    test('multiple active hold-to-speak sessions + passive <-> active transitions',
+        () async {
+      final mic = _FakeMic();
+      final backend = _FakeControlBackend();
+      final c = await _connectedController(backend: backend, mic: mic);
+
+      // 3 consecutive active hold-to-speak sessions (with pre-roll audio).
+      for (var i = 0; i < 3; i++) {
+        final f = c.startHoldVoice();
+        await Future<void>.delayed(Duration.zero);
+        mic.emitSpeech(); // captured as pre-roll before or right as TV opens
+        expect(await f, isTrue);
+        expect(c.voiceMode, VoiceMode.activeHold);
+        mic.emitSpeech();
+        await c.endHoldVoice();
+        expect(c.voiceMode, VoiceMode.idle);
+        expect(backend.voiceOpen, isFalse);
+      }
+
+      // Active -> Passive -> Active transitions.
+      backend.pushPassiveVoiceBegin(50);
+      await Future<void>.delayed(Duration.zero);
+      expect(c.voiceMode, VoiceMode.passiveTv);
+      backend.pushVoiceEnd(50);
+      await Future<void>.delayed(Duration.zero);
+      expect(c.voiceMode, VoiceMode.idle);
+
+      expect(await c.startHoldVoice(), isTrue);
+      await c.endHoldVoice();
+      expect(c.voiceMode, VoiceMode.idle);
+      c.dispose();
+    });
+
+    test('RemoteIncoming parses RemoteAppInfo.counter and RemoteClient preserves ime_counter across edits',
+        () {
+      final appInfo = ProtoWriter()
+        ..writeInt(1, 5)
+        ..writeString(12, 'com.google.android.youtube.tv');
+      final status = ProtoWriter()
+        ..writeInt(1, 2)
+        ..writeString(2, 'cats')
+        ..writeInt(3, 4)
+        ..writeInt(4, 4);
+      final show = ProtoWriter()
+        ..writeMessage(1, appInfo)
+        ..writeMessage(2, status);
+      final msg = ProtoWriter()..writeMessage(22, show);
+
+      final parsed = RemoteIncoming.parse(msg.toBytes());
+      expect(parsed.imeCounter, 5);
+      expect(parsed.textFieldStatus?.imeCounter, 5);
+      expect(parsed.textFieldStatus?.appPackage, 'com.google.android.youtube.tv');
+    });
+
+    test('repeated text edits, backspace, clear, reconnect, error recovery, and privacy-safe diagnostics',
+        () async {
+      DiagnosticLog.instance.clear();
+      final backend = _FakeControlBackend();
+      final c = await _connectedController(backend: backend);
+
+      // Repeated IME edit/backspace/replace/clear/re-type cycle.
+      backend.pushImeStatus(const RemoteTextFieldStatus(
+        counterField: 3,
+        value: '',
+        imeCounter: 7,
+      ));
+      await Future<void>.delayed(Duration.zero);
+      await c.updateTextInput('secret query');
+      await c.updateTextInput('secret');
+      await c.updateTextInput('replacement');
+      await c.clearTextInput();
+      await c.updateTextInput('again');
+      expect(c.textInputValue, 'again');
+      expect(backend.imeReplacements, [
+        (0, 0, 'secret query'),
+        (0, 12, 'secret'),
+        (0, 6, 'replacement'),
+        (0, 11, ''),
+        (0, 0, 'again'),
+      ]);
+
+      // Error in IME invalidates stale session and allows fallback edits to recover.
+      backend.throwOnImeReplace = true;
+      await c.updateTextInput('hello');
+      backend.throwOnImeReplace = false;
+      expect(c.imeStatus, isNull);
+      backend.texts.clear();
+      backend.backspaces = 0;
+      await c.updateTextInput('help');
+      expect(backend.texts.join(), isNotEmpty);
+
+      // Disconnect & reconnect recovers cleanly without dropping subsequent edits.
+      backend.pushDisconnect();
+      await Future<void>.delayed(Duration.zero);
+      await c.updateTextInput('while offline');
+      await backend.connect();
+      await Future<void>.delayed(Duration.zero);
+      backend.texts.clear();
+      await c.updateTextInput('reconnected');
+      expect(backend.texts.join(), 'reconnected');
+
+      // Diagnostic logs record activity without leaking typed text.
+      final exported = DiagnosticLog.instance.exportText();
+      expect(exported, contains('[text]'));
+      expect(exported, isNot(contains('secret query')));
+      expect(exported, isNot(contains('replacement')));
+      expect(exported, isNot(contains('reconnected')));
+      c.dispose();
     });
   });
 

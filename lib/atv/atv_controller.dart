@@ -9,6 +9,7 @@ import 'backend.dart';
 import 'certificate.dart';
 import 'cvte_backend.dart';
 import 'cvte_pin.dart';
+import 'diagnostics.dart';
 import 'discovery.dart';
 import 'air_mouse.dart';
 import 'googletv_backend.dart';
@@ -31,7 +32,13 @@ import '../ui/theme.dart' show Haptics;
 export '../i18n/strings.dart' show AppLang, AppLangInfo;
 
 export 'backend.dart'
-    show RemoteProtocol, RemoteProtocolLabel, RemoteTextFieldStatus;
+    show
+        RemoteProtocol,
+        RemoteProtocolLabel,
+        RemoteTextFieldStatus,
+        RemoteVoiceBeginEvent,
+        RemoteVoiceEndEvent,
+        RemoteVoiceEvent;
 export 'roku_backend.dart' show RokuApp;
 // RemoteLayout / RemoteLayoutInfo are defined in this file and available to importers.
 
@@ -64,9 +71,11 @@ extension RemoteLayoutInfo on RemoteLayout {
       };
 }
 
-/// Active microphone mode for NEON Remote's dual-mode voice button.
+/// Active microphone mode for NEON Remote's voice workflows.
 enum VoiceMode {
   idle,
+  passiveTv,
+  activeHold,
   nativeTv,
   phoneDictation,
 }
@@ -108,6 +117,8 @@ class AtvController extends ChangeNotifier {
   final RemoteBackend Function(PairedTv tv)? _backendFactory;
   final VoiceMic _mic;
   final OnDeviceSpeech _speech;
+  final Duration _keySyncDelay;
+  final Duration _holdReleaseTailDelay;
 
   AtvController({
     SecretStore? secrets,
@@ -115,11 +126,15 @@ class AtvController extends ChangeNotifier {
     RemoteBackend Function(PairedTv tv)? backendFactory,
     VoiceMic? mic,
     OnDeviceSpeech? speech,
+    Duration keySyncDelay = const Duration(milliseconds: 18),
+    Duration holdReleaseTailDelay = const Duration(milliseconds: 120),
   })  : _secrets = secrets ?? SecretStore(),
         _discoverFn = discoverFn ?? TvDiscovery.discover,
         _backendFactory = backendFactory,
         _mic = mic ?? VoiceMic(),
-        _speech = speech ?? OnDeviceSpeech();
+        _speech = speech ?? OnDeviceSpeech(),
+        _keySyncDelay = keySyncDelay,
+        _holdReleaseTailDelay = holdReleaseTailDelay;
 
   /// All TVs we've paired with, most-recently-used first.
   List<PairedTv> pairedTvs = [];
@@ -139,6 +154,7 @@ class AtvController extends ChangeNotifier {
   RemoteBackend? _backend;
   StreamSubscription<RemoteConnectionState>? _backendSub;
   StreamSubscription<RemoteTextFieldStatus?>? _imeSub;
+  StreamSubscription<RemoteVoiceEvent>? _voiceEventSub;
   RemoteTextFieldStatus? imeStatus;
 
   // Auto-reconnect state.
@@ -177,7 +193,7 @@ class AtvController extends ChangeNotifier {
   bool onboarded = false;
 
   /// App version shown in Settings → About.
-  String get appVersion => '1.1.0';
+  String get appVersion => '1.1.2';
 
   String? get host => _active?.host ?? _pendingHost;
   String get tvName {
@@ -918,6 +934,8 @@ class AtvController extends ChangeNotifier {
     _backendSub = null;
     await _imeSub?.cancel();
     _imeSub = null;
+    await _voiceEventSub?.cancel();
+    _voiceEventSub = null;
     imeStatus = null;
     _backend?.dispose();
 
@@ -972,18 +990,51 @@ class AtvController extends ChangeNotifier {
     if (backend is ImeCapableBackend) {
       final imeBackend = backend as ImeCapableBackend;
       imeStatus = imeBackend.imeStatus;
+      if (imeStatus != null && !_textSyncActive && _pendingTextTarget == null) {
+        _tvSyncedText = imeStatus!.value;
+        textInputValue = imeStatus!.value;
+      }
       _imeSub = imeBackend.imeStatusStream.listen((status) {
         imeStatus = status;
+        if (status != null) {
+          _tvSyncedText = status.value;
+          DiagnosticLog.instance.record(
+            'ime',
+            'stream status len=${status.value.length} imeCtr=${status.imeCounter} fldCtr=${status.counterField}',
+          );
+          if (!_textSyncActive && _pendingTextTarget == null) {
+            textInputValue = status.value;
+          }
+        } else {
+          DiagnosticLog.instance.record('ime', 'stream status=null');
+          if (!_textSyncActive && _pendingTextTarget == null) {
+            _tvSyncedText = '';
+          }
+        }
         notifyListeners();
       });
     } else {
       imeStatus = null;
     }
+    if (backend is VoiceSessionBackend) {
+      final voiceBackend = backend as VoiceSessionBackend;
+      _voiceEventSub = voiceBackend.voiceEventStream.listen((event) {
+        if (event is RemoteVoiceBeginEvent) {
+          _handlePassiveVoiceBegin(voiceBackend, event);
+        } else if (event is RemoteVoiceEndEvent) {
+          _handleRemoteVoiceEnd(event);
+        }
+      });
+    }
     _backendSub = backend.stateStream.listen((s) {
       connection = s;
+      DiagnosticLog.instance.record('conn', 'state=${s.name}');
       if (s == RemoteConnectionState.disconnected) {
         imeStatus = null;
-        if (voiceMode == VoiceMode.nativeTv) {
+        _tvSyncedText = '';
+        if (voiceMode == VoiceMode.nativeTv ||
+            voiceMode == VoiceMode.passiveTv ||
+            voiceMode == VoiceMode.activeHold) {
           stopVoice();
         }
         _onUnexpectedDrop(backend);
@@ -1029,8 +1080,21 @@ class AtvController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void sendKey(int keyCode) => _backend?.sendKey(keyCode);
-  void launchApp(String uri) => _backend?.launchApp(uri);
+  void sendKey(int keyCode) {
+    if (keyCode == KeyCode.home || keyCode == KeyCode.back) {
+      _pendingTextTarget = null;
+      _tvSyncedText = '';
+      textInputValue = '';
+    }
+    _backend?.sendKey(keyCode);
+  }
+
+  void launchApp(String uri) {
+    _pendingTextTarget = null;
+    _tvSyncedText = '';
+    textInputValue = '';
+    _backend?.launchApp(uri);
+  }
 
   /// Launches a configured TV app shortcut strictly on the connected TV.
   Future<bool> launchTvApp(TvAppShortcut app) async {
@@ -1054,71 +1118,217 @@ class AtvController extends ChangeNotifier {
     }
   }
 
-  /// Synchronizes edits from the native mobile keyboard to the TV without
-  /// duplicating unchanged text. Uses Android TV IME batch edit when active,
-  /// otherwise sends a minimal backspace + key-inject diff.
+  // --- Unified Editable Text Input & Coalescing Sync Queue ---
+
+  /// Authoritative editable text state shown in the phone's Text Input field.
+  String textInputValue = '';
+
+  /// Tracks what was last confirmed sent to the TV so deletions, replacements,
+  /// clearing, and re-opening never drift.
+  String _tvSyncedText = '';
+  String? _pendingTextTarget;
+  bool _textSyncActive = false;
+  Completer<void>? _textSyncIdle;
+
+  /// Controls whether on-device phone dictation appends to or replaces
+  /// [textInputValue] inside the Text Input sheet.
+  bool dictationReplaceMode = false;
+
+  void setDictationReplaceMode(bool replace) {
+    if (dictationReplaceMode == replace) return;
+    dictationReplaceMode = replace;
+    notifyListeners();
+  }
+
+  /// Replaces the authoritative editable text state and queues a coalesced
+  /// sync to the TV (either structured Android TV IME batch edit or paced
+  /// keycode diff fallback).
+  Future<void> updateTextInput(String next) {
+    textInputValue = next;
+    _pendingTextTarget = next;
+    DiagnosticLog.instance.record(
+      'text',
+      'enqueue len=${next.length} syncedLen=${_tvSyncedText.length} ime=${imeStatus != null}',
+    );
+    notifyListeners();
+    return _drainTextSyncQueue();
+  }
+
+  /// Clears both the authoritative phone text field and the synchronized TV
+  /// input text.
+  Future<void> clearTextInput() => updateTextInput('');
+
+  /// Ensures all pending edits have flushed before confirming with Enter/Search.
+  Future<void> submitTextInput() async {
+    await _drainTextSyncQueue();
+    if (_backend != null && isConnected) {
+      _backend!.enter();
+    }
+  }
+
+  /// Applies dictated words into the authoritative editable text field so the
+  /// user can review, backspace, replace, or submit them.
+  Future<void> applyDictatedText(
+    String text, {
+    bool? replaceAll,
+    int? selectionStart,
+    int? selectionEnd,
+  }) async {
+    final clean = text.trim();
+    if (clean.isEmpty) return;
+    final doReplace = replaceAll ?? dictationReplaceMode;
+    final String next;
+    if (doReplace || textInputValue.isEmpty) {
+      next = clean;
+    } else if (selectionStart != null &&
+        selectionEnd != null &&
+        selectionStart >= 0 &&
+        selectionEnd >= selectionStart &&
+        selectionEnd <= textInputValue.length) {
+      final before = textInputValue.substring(0, selectionStart);
+      final after = textInputValue.substring(selectionEnd);
+      final needSpace =
+          before.isNotEmpty && !before.endsWith(' ') && !clean.startsWith(' ');
+      next = '$before${needSpace ? ' ' : ''}$clean$after';
+    } else {
+      final needSpace = !textInputValue.endsWith(' ');
+      next = '$textInputValue${needSpace ? ' ' : ''}$clean';
+    }
+    await updateTextInput(next);
+  }
+
+  /// Compatibility entry point: keeps callers passing (previous, current)
+  /// synchronized without duplicating text or losing deletes.
   void syncTextInput({
     required String previous,
     required String current,
   }) {
-    final b = _backend;
-    if (b == null) return;
-    if (previous == current) return;
+    if (previous == current && _tvSyncedText == current) return;
+    if (imeStatus == null && !_textSyncActive && _tvSyncedText != previous) {
+      _tvSyncedText = _transmittableText(previous);
+    }
+    updateTextInput(current);
+  }
 
-    if (imeStatus != null && b is ImeCapableBackend) {
-      final imeBackend = b as ImeCapableBackend;
-      if (imeBackend.sendImeReplace(
-        replaceStart: 0,
-        replaceEnd: imeStatus!.value.length,
-        text: current,
-      )) {
-        imeStatus = imeBackend.imeStatus;
-        return;
+  Future<void> _drainTextSyncQueue() async {
+    if (_textSyncActive) {
+      return _textSyncIdle?.future ?? Future.value();
+    }
+    _textSyncActive = true;
+    _textSyncIdle = Completer<void>();
+    try {
+      while (_pendingTextTarget != null) {
+        final target = _pendingTextTarget!;
+        _pendingTextTarget = null;
+        final b = _backend;
+        if (b == null || !isConnected) {
+          DiagnosticLog.instance.record('text', 'sync skipped: disconnected');
+          break;
+        }
+        try {
+          if (imeStatus != null && b is ImeCapableBackend) {
+            final imeBackend = b as ImeCapableBackend;
+            final cur = imeStatus!.value;
+            if (cur == target) {
+              _tvSyncedText = target;
+              continue;
+            }
+            if (imeBackend.sendImeReplace(
+              replaceStart: 0,
+              replaceEnd: cur.length,
+              text: target,
+            )) {
+              imeStatus = imeBackend.imeStatus;
+              _tvSyncedText = target;
+              DiagnosticLog.instance.record(
+                'text',
+                'ime replace curLen=${cur.length} -> nextLen=${target.length}',
+              );
+              continue;
+            }
+          }
+
+          // Direct keycode injection fallback (e.g. YouTube Cobalt search):
+          // filter to keycode-mappable chars so our tracked TV buffer always
+          // equals the exact chars on screen and backspaces never drift.
+          final mappedTarget = _transmittableText(target);
+          final prefix = _commonPrefixLen(_tvSyncedText, mappedTarget);
+          final deletes = _tvSyncedText.length - prefix;
+          final suffix = mappedTarget.substring(prefix);
+          DiagnosticLog.instance.record(
+            'text',
+            'key fallback dels=$deletes addLen=${suffix.length} curLen=${_tvSyncedText.length}',
+          );
+
+          for (var i = 0; i < deletes; i++) {
+            if (_backend != b || !isConnected || _pendingTextTarget != null) {
+              break;
+            }
+            b.backspace();
+            if (_tvSyncedText.isNotEmpty) {
+              _tvSyncedText =
+                  _tvSyncedText.substring(0, _tvSyncedText.length - 1);
+            }
+            if (_keySyncDelay > Duration.zero) {
+              await Future<void>.delayed(_keySyncDelay);
+            }
+          }
+          if (_backend != b || !isConnected || _pendingTextTarget != null) {
+            continue;
+          }
+
+          for (var i = 0; i < suffix.length; i++) {
+            if (_backend != b || !isConnected || _pendingTextTarget != null) {
+              break;
+            }
+            final ch = suffix[i];
+            b.sendText(ch);
+            _tvSyncedText += ch;
+            if (_keySyncDelay > Duration.zero && i + 1 < suffix.length) {
+              await Future<void>.delayed(_keySyncDelay);
+            }
+          }
+        } catch (e) {
+          // Recover cleanly instead of leaving the sync queue wedged or crashing
+          // subsequent edits.
+          lastError = 'Text sync error: $e';
+          DiagnosticLog.instance.record('text', 'sync error=$e');
+          if (imeStatus != null && b is ImeCapableBackend) {
+            (b as ImeCapableBackend).invalidateIme();
+            imeStatus = null;
+          }
+          notifyListeners();
+        }
       }
-    }
-
-    // Minimal diff fallback when TV did not expose RemoteTextFieldStatus.
-    var prefix = 0;
-    final minLen = math.min(previous.length, current.length);
-    while (prefix < minLen &&
-        previous.codeUnitAt(prefix) == current.codeUnitAt(prefix)) {
-      prefix++;
-    }
-    final deletes = previous.length - prefix;
-    for (var i = 0; i < deletes; i++) {
-      b.backspace();
-    }
-    if (prefix < current.length) {
-      b.sendText(current.substring(prefix));
+    } finally {
+      _textSyncActive = false;
+      final done = _textSyncIdle;
+      _textSyncIdle = null;
+      done?.complete();
     }
   }
 
-  /// Inserts completed text (e.g. Mode B on-device dictation) once at the
-  /// active TV cursor/selection when IME status is present, or via key inject.
-  void insertText(String text) {
-    final clean = text.trim();
-    final b = _backend;
-    if (clean.isEmpty || b == null) return;
-
-    final status = imeStatus;
-    if (status != null && b is ImeCapableBackend) {
-      final imeBackend = b as ImeCapableBackend;
-      final cur = status.value;
-      final start = status.start.clamp(0, cur.length);
-      final end = status.end.clamp(start, cur.length);
-      final needsLeadingSpace =
-          start > 0 && cur.codeUnitAt(start - 1) != 0x20 && !clean.startsWith(' ');
-      final insertion = needsLeadingSpace ? ' $clean' : clean;
-      if (imeBackend.sendImeReplace(
-        replaceStart: start,
-        replaceEnd: end,
-        text: insertion,
-      )) {
-        imeStatus = imeBackend.imeStatus;
-        return;
-      }
+  static int _commonPrefixLen(String a, String b) {
+    final limit = math.min(a.length, b.length);
+    var i = 0;
+    while (i < limit && a.codeUnitAt(i) == b.codeUnitAt(i)) {
+      i++;
     }
-    b.sendText(clean);
+    return i;
+  }
+
+  static String _transmittableText(String input) {
+    final sb = StringBuffer();
+    for (final ch in input.split('')) {
+      if (keyCodeForChar(ch) != null) sb.write(ch);
+    }
+    return sb.toString();
+  }
+
+  /// Inserts completed text (e.g. from on-device dictation) into the single
+  /// authoritative editable text state and syncs it to the TV.
+  void insertText(String text) {
+    applyDictatedText(text);
   }
 
   /// Roku-only: the apps installed on the active TV (empty for other backends).
@@ -1217,7 +1427,7 @@ class AtvController extends ChangeNotifier {
     await prefs.setDouble(_kMouseSens, mouseSensitivity);
   }
 
-  // --- Voice (Mode A: Native TV Voice, Mode B: Phone On-Device Dictation) ---
+  // --- Voice (Passive TV Search, Active Hold-to-Speak, Tap TV Voice, Text Dictation) ---
   VoiceMode voiceMode = VoiceMode.idle;
   String voiceStatusLabel = '';
   String dictationPartial = '';
@@ -1228,75 +1438,403 @@ class AtvController extends ChangeNotifier {
   Timer? _dictationStopTimer;
   bool _heardSpeech = false;
   bool _dictationInserted = false;
+  bool _voiceStarting = false;
+  bool _holdActive = false;
+  int? _activeVoiceSessionId;
+
+  /// Passive Mode A: TV initiated voice search (e.g. user activated the mic
+  /// icon inside a TV app such as YouTube search). Accepts each new session
+  /// cleanly across repeated uses, tears down stale prior passive sessions,
+  /// verifies mic permission, and streams PCM until silence or TV end.
+  Future<void> _handlePassiveVoiceBegin(
+    VoiceSessionBackend voiceBackend,
+    RemoteVoiceBeginEvent event,
+  ) async {
+    DiagnosticLog.instance.record(
+      'voice',
+      'passive begin sid=${event.sessionId} sr=${event.sampleRate} pkg=${event.packageName} curMode=${voiceMode.name} activeSid=$_activeVoiceSessionId',
+    );
+    if (_disposed || !isConnected) return;
+    if (voiceMode == VoiceMode.activeHold) {
+      // Hold-to-speak is already owning the session.
+      return;
+    }
+    if (voiceMode == VoiceMode.passiveTv &&
+        _activeVoiceSessionId == event.sessionId) {
+      // Duplicate begin for the currently active passive session.
+      return;
+    }
+    if (voiceActive) {
+      // Cleanly replace any lingering prior session (passive or tap) so
+      // repeated TV voice searches never get blocked.
+      await _resetLocalVoiceOnly();
+    }
+    if (_voiceStarting) return;
+    _voiceStarting = true;
+    try {
+      if (!await _mic.ensurePermission()) {
+        voiceBackend.rejectVoiceSession(event.sessionId);
+        lastError = 'Microphone permission required for TV voice search.';
+        DiagnosticLog.instance.record('voice', 'passive denied mic permission');
+        notifyListeners();
+        return;
+      }
+      if (!isConnected || _disposed || _backend == null) return;
+
+      _activeVoiceSessionId = event.sessionId;
+      voiceBackend.acceptVoiceSession(
+        event.sessionId,
+        sampleRate: event.sampleRate,
+      );
+      voiceMode = VoiceMode.passiveTv;
+      voiceStatusLabel = 'TV is listening… Speak now';
+      dictationPartial = '';
+      _heardSpeech = false;
+      notifyListeners();
+
+      await _startPcmCapture(
+        sampleRate: event.sampleRate,
+        allowSilenceAutoStop: true,
+        maxDuration: const Duration(seconds: 15),
+      );
+    } catch (e) {
+      await _cleanupFailedVoiceStart('Could not start TV microphone stream: $e');
+    } finally {
+      _voiceStarting = false;
+    }
+  }
+
+  Future<void> _resetLocalVoiceOnly() async {
+    _voiceMaxTimer?.cancel();
+    _voiceMaxTimer = null;
+    _voiceSilenceTimer?.cancel();
+    _voiceSilenceTimer = null;
+    _holdActive = false;
+    _heardSpeech = false;
+    _activeVoiceSessionId = null;
+    await _mic.stop();
+    voiceMode = VoiceMode.idle;
+    voiceStatusLabel = '';
+  }
+
+  Future<void> _handleRemoteVoiceEnd(RemoteVoiceEndEvent event) async {
+    DiagnosticLog.instance.record(
+      'voice',
+      'remote end sid=${event.sessionId} activeSid=$_activeVoiceSessionId mode=${voiceMode.name}',
+    );
+    if (voiceMode != VoiceMode.passiveTv &&
+        voiceMode != VoiceMode.activeHold &&
+        voiceMode != VoiceMode.nativeTv) {
+      return;
+    }
+    if (event.sessionId != 0 &&
+        _activeVoiceSessionId != null &&
+        event.sessionId != _activeVoiceSessionId) {
+      // Ignore stale end event from a previous session.
+      return;
+    }
+    await _resetLocalVoiceOnly();
+    notifyListeners();
+  }
+
+  /// Active Mode B (Hold-to-Speak): presses down the Mic button to pre-warm
+  /// audio capture immediately, opens a TV voice session, flushes pre-roll
+  /// audio once TV accepts, and streams continuously while held.
+  Future<bool> startHoldVoice() async {
+    DiagnosticLog.instance.record(
+      'voice',
+      'hold start requested mode=${voiceMode.name} starting=$_voiceStarting connected=$isConnected',
+    );
+    if (_backend == null || !isConnected) {
+      lastError = 'Connect to your TV first.';
+      notifyListeners();
+      return false;
+    }
+    if (voiceMode == VoiceMode.passiveTv) {
+      _voiceSilenceTimer?.cancel();
+      _voiceSilenceTimer = null;
+      _holdActive = true;
+      voiceMode = VoiceMode.activeHold;
+      voiceStatusLabel = 'Streaming to TV… Release to send';
+      DiagnosticLog.instance.record('voice', 'hold promoted passive session');
+      notifyListeners();
+      return true;
+    }
+    if (_voiceStarting || voiceActive) return false;
+    if (airMouseActive) await stopAirMouse();
+
+    _voiceStarting = true;
+    _holdActive = true;
+    const preRollMaxBytes = 24 * 1024;
+    final preRoll = <Uint8List>[];
+    var preRollBytes = 0;
+    var streamingLive = false;
+
+    try {
+      if (!await _mic.ensurePermission()) {
+        _holdActive = false;
+        lastError = 'Microphone permission denied';
+        DiagnosticLog.instance.record('voice', 'hold mic permission denied');
+        notifyListeners();
+        return false;
+      }
+      if (!_holdActive || _disposed) {
+        _holdActive = false;
+        return false;
+      }
+
+      voiceMode = VoiceMode.activeHold;
+      voiceStatusLabel = 'Starting TV voice…';
+      dictationPartial = '';
+      _heardSpeech = false;
+      notifyListeners();
+
+      // Pre-warm audio capture before TV opens voice_begin so early syllables
+      // spoken while Google Voice Search appears on screen are preserved.
+      var captureRate = 8000;
+      await _mic.start(
+        (pcm) {
+          if (voiceMode != VoiceMode.activeHold) return;
+          if (!streamingLive) {
+            preRoll.add(pcm);
+            preRollBytes += pcm.length;
+            while (preRollBytes > preRollMaxBytes && preRoll.isNotEmpty) {
+              preRollBytes -= preRoll.removeAt(0).length;
+            }
+            return;
+          }
+          _backend?.sendVoiceChunk(pcm);
+        },
+        sampleRate: captureRate,
+        onError: (err) {
+          lastError = 'Microphone capture interrupted: $err';
+          DiagnosticLog.instance.record('voice', 'hold capture error=$err');
+          stopVoice();
+        },
+      );
+
+      final ok = await _backend!.startVoice();
+      if (!ok || !_holdActive || !isConnected || _disposed) {
+        await _mic.stop();
+        if (ok) _backend?.endVoice();
+        voiceMode = VoiceMode.idle;
+        voiceStatusLabel = '';
+        if (!ok) {
+          lastError = 'Native voice search not supported on this TV';
+          DiagnosticLog.instance.record('voice', 'hold TV rejected startVoice');
+        } else {
+          DiagnosticLog.instance.record('voice', 'hold aborted during handshake');
+        }
+        _holdActive = false;
+        _activeVoiceSessionId = null;
+        notifyListeners();
+        return false;
+      }
+
+      final tvRate = _backend is VoiceSessionBackend
+          ? (_backend as VoiceSessionBackend).activeVoiceSampleRate
+          : 8000;
+      if (tvRate != captureRate) {
+        DiagnosticLog.instance.record(
+          'voice',
+          'restarting mic for TV sampleRate=$tvRate',
+        );
+        preRoll.clear();
+        await _mic.start(
+          (pcm) {
+            if (voiceMode != VoiceMode.activeHold) return;
+            _backend?.sendVoiceChunk(pcm);
+          },
+          sampleRate: tvRate,
+          onError: (err) {
+            lastError = 'Microphone capture interrupted: $err';
+            stopVoice();
+          },
+        );
+      }
+
+      streamingLive = true;
+      for (final chunk in preRoll) {
+        _backend?.sendVoiceChunk(chunk);
+      }
+      preRoll.clear();
+
+      _voiceMaxTimer?.cancel();
+      _voiceMaxTimer = Timer(const Duration(seconds: 30), () {
+        if (voiceMode == VoiceMode.activeHold) stopVoice();
+      });
+
+      if (voiceMode == VoiceMode.activeHold) {
+        voiceStatusLabel = 'Streaming to TV… Release to send';
+        DiagnosticLog.instance.record('voice', 'hold streaming active');
+        notifyListeners();
+      }
+      return true;
+    } catch (e) {
+      await _cleanupFailedVoiceStart('Voice recording failed: $e');
+      return false;
+    } finally {
+      _voiceStarting = false;
+    }
+  }
+
+  /// Ends an Active Hold-to-Speak session on button release.
+  Future<void> endHoldVoice() async {
+    _holdActive = false;
+    DiagnosticLog.instance.record(
+      'voice',
+      'hold end starting=$_voiceStarting mode=${voiceMode.name}',
+    );
+    if (_voiceStarting) {
+      return;
+    }
+    if (voiceMode == VoiceMode.activeHold) {
+      if (_holdReleaseTailDelay > Duration.zero) {
+        await Future<void>.delayed(_holdReleaseTailDelay);
+      }
+      if (voiceMode == VoiceMode.activeHold) {
+        await stopVoice();
+      }
+    }
+  }
+
+  /// Cancels an Active Hold-to-Speak session on gesture cancel / interruption.
+  Future<void> cancelHoldVoice() => endHoldVoice();
 
   /// Mode A (Tap): toggles the TV's native Android TV voice assistant using
   /// the phone's microphone streamed over Android TV Remote v2 voice packets.
   Future<bool> toggleNativeVoice() async {
-    if (voiceMode == VoiceMode.nativeTv) {
+    if (voiceMode == VoiceMode.nativeTv ||
+        voiceMode == VoiceMode.passiveTv ||
+        voiceMode == VoiceMode.activeHold) {
       await stopVoice();
       return false;
     }
     return startVoice();
   }
 
-  /// Starts Mode A (native TV voice search).
+  /// Starts tap-triggered native TV voice search.
   Future<bool> startVoice() async {
     if (_backend == null || !isConnected) {
       lastError = 'Connect to your TV first.';
       notifyListeners();
       return false;
     }
+    if (_voiceStarting) return false;
     if (voiceMode == VoiceMode.phoneDictation) {
       await cancelPhoneDictation();
     }
-    if (voiceMode == VoiceMode.nativeTv) return false;
+    if (voiceActive) return false;
     if (airMouseActive) await stopAirMouse();
 
-    if (!await _mic.ensurePermission()) {
-      lastError = 'Microphone permission denied';
+    _voiceStarting = true;
+    try {
+      if (!await _mic.ensurePermission()) {
+        lastError = 'Microphone permission denied';
+        notifyListeners();
+        return false;
+      }
+
+      voiceMode = VoiceMode.nativeTv;
+      voiceStatusLabel = 'Starting TV voice…';
+      dictationPartial = '';
+      _heardSpeech = false;
       notifyListeners();
-      return false;
-    }
 
-    voiceMode = VoiceMode.nativeTv;
-    voiceStatusLabel = 'Starting TV voice…';
-    dictationPartial = '';
-    _heardSpeech = false;
-    notifyListeners();
+      final ok = await _backend!.startVoice();
+      if (!ok || !isConnected || _disposed) {
+        if (ok) _backend?.endVoice();
+        voiceMode = VoiceMode.idle;
+        voiceStatusLabel = '';
+        if (!ok) lastError = 'Native voice search not supported on this TV';
+        notifyListeners();
+        return false;
+      }
 
-    final ok = await _backend!.startVoice();
-    if (!ok) {
-      voiceMode = VoiceMode.idle;
-      voiceStatusLabel = '';
-      lastError = 'Native voice search not supported on this TV';
+      voiceStatusLabel = 'Listening on TV…';
       notifyListeners();
+
+      final sr = _backend is VoiceSessionBackend
+          ? (_backend as VoiceSessionBackend).activeVoiceSampleRate
+          : 8000;
+      await _startPcmCapture(
+        sampleRate: sr,
+        allowSilenceAutoStop: true,
+        maxDuration: const Duration(seconds: 15),
+      );
+      return true;
+    } catch (e) {
+      await _cleanupFailedVoiceStart('Voice recording failed: $e');
       return false;
+    } finally {
+      _voiceStarting = false;
     }
+  }
 
-    voiceStatusLabel = 'Listening on TV…';
-    notifyListeners();
-
+  Future<void> _startPcmCapture({
+    required int sampleRate,
+    required bool allowSilenceAutoStop,
+    required Duration maxDuration,
+  }) async {
     _voiceMaxTimer?.cancel();
-    _voiceMaxTimer = Timer(const Duration(seconds: 15), () {
-      if (voiceMode == VoiceMode.nativeTv) stopVoice();
-    });
-
-    await _mic.start((pcm) {
-      if (voiceMode != VoiceMode.nativeTv) return;
-      _backend?.sendVoiceChunk(pcm);
-      if (_pcmHasSpeech(pcm)) {
-        _heardSpeech = true;
-        _voiceSilenceTimer?.cancel();
-        _voiceSilenceTimer = Timer(const Duration(milliseconds: 2500), () {
-          if (voiceMode == VoiceMode.nativeTv) stopVoice();
-        });
-      } else if (_heardSpeech && _voiceSilenceTimer == null) {
-        _voiceSilenceTimer = Timer(const Duration(milliseconds: 2500), () {
-          if (voiceMode == VoiceMode.nativeTv) stopVoice();
-        });
+    _voiceMaxTimer = Timer(maxDuration, () {
+      if (voiceMode == VoiceMode.nativeTv ||
+          voiceMode == VoiceMode.passiveTv ||
+          voiceMode == VoiceMode.activeHold) {
+        stopVoice();
       }
     });
-    return true;
+
+    await _mic.start(
+      (pcm) {
+        if (voiceMode != VoiceMode.nativeTv &&
+            voiceMode != VoiceMode.passiveTv &&
+            voiceMode != VoiceMode.activeHold) {
+          return;
+        }
+        _backend?.sendVoiceChunk(pcm);
+        if (!allowSilenceAutoStop) return;
+        if (_pcmHasSpeech(pcm)) {
+          _heardSpeech = true;
+          _voiceSilenceTimer?.cancel();
+          _voiceSilenceTimer = Timer(const Duration(milliseconds: 2500), () {
+            if (voiceMode == VoiceMode.nativeTv ||
+                voiceMode == VoiceMode.passiveTv) {
+              stopVoice();
+            }
+          });
+        } else if (_heardSpeech && _voiceSilenceTimer == null) {
+          _voiceSilenceTimer = Timer(const Duration(milliseconds: 2500), () {
+            if (voiceMode == VoiceMode.nativeTv ||
+                voiceMode == VoiceMode.passiveTv) {
+              stopVoice();
+            }
+          });
+        }
+      },
+      sampleRate: sampleRate,
+      onError: (err) {
+        lastError = 'Microphone capture interrupted: $err';
+        stopVoice();
+      },
+    );
+  }
+
+  Future<void> _cleanupFailedVoiceStart(String errorMsg) async {
+    _voiceMaxTimer?.cancel();
+    _voiceMaxTimer = null;
+    _voiceSilenceTimer?.cancel();
+    _voiceSilenceTimer = null;
+    _holdActive = false;
+    _heardSpeech = false;
+    _activeVoiceSessionId = null;
+    await _mic.stop();
+    _backend?.endVoice();
+    voiceMode = VoiceMode.idle;
+    voiceStatusLabel = '';
+    lastError = errorMsg;
+    DiagnosticLog.instance.record('voice', 'failed start err=$errorMsg');
+    notifyListeners();
   }
 
   static bool _pcmHasSpeech(Uint8List pcm) {
@@ -1313,11 +1851,21 @@ class AtvController extends ChangeNotifier {
     _voiceMaxTimer = null;
     _voiceSilenceTimer?.cancel();
     _voiceSilenceTimer = null;
+    _holdActive = false;
     if (voiceMode == VoiceMode.phoneDictation) {
       await cancelPhoneDictation();
       return;
     }
-    if (voiceMode != VoiceMode.nativeTv) return;
+    if (voiceMode != VoiceMode.nativeTv &&
+        voiceMode != VoiceMode.passiveTv &&
+        voiceMode != VoiceMode.activeHold) {
+      return;
+    }
+    DiagnosticLog.instance.record(
+      'voice',
+      'stop mode=${voiceMode.name} activeSid=$_activeVoiceSessionId',
+    );
+    _activeVoiceSessionId = null;
     await _mic.stop();
     _backend?.endVoice();
     voiceMode = VoiceMode.idle;
@@ -1458,6 +2006,7 @@ class AtvController extends ChangeNotifier {
     _dictationStopTimer?.cancel();
     _backendSub?.cancel();
     _imeSub?.cancel();
+    _voiceEventSub?.cancel();
     _mic.dispose();
     _speech.dispose();
     _airMouse.dispose();

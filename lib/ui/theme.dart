@@ -1,5 +1,8 @@
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../atv/diagnostics.dart';
 
 /// Direction-aware icon helpers. In RTL, "back" should visually point to the
 /// right, so these return the mirrored icon based on the ambient text
@@ -104,48 +107,134 @@ class AppTheme {
   }
 }
 
+/// Discrete subtle haptic profiles exposed by [Haptics].
+enum HapticKind { tap, nav, select, confirm, heavy, power }
+
 /// Haptic helpers tuned per interaction type for a subtle, tactile remote feel.
 /// All calls are no-ops when [enabled] is false (user setting) and debounced
 /// so nested gesture handlers or fast long-press repeats never over-vibrate.
 class Haptics {
-  static bool enabled = true;
-  static int _lastMs = 0;
+  static const MethodChannel _channel =
+      MethodChannel('com.molood.atv_remote/haptics');
 
-  static bool _shouldFire({int minGapMs = 45}) {
+  static const int defaultCooldownMs = 85;
+  static final Stopwatch _clock = Stopwatch()..start();
+
+  @visibleForTesting
+  static int Function()? clockMsOverride;
+
+  static bool enabled = true;
+  static int _lastMs = -1000;
+
+  /// Optional test hook invoked whenever a haptic passes enablement + debounce.
+  static void Function(HapticKind kind)? testObserver;
+
+  static void resetForTest() {
+    _lastMs = -1000;
+    testObserver = null;
+    clockMsOverride = null;
+  }
+
+  static int _nowMs() => clockMsOverride?.call() ?? _clock.elapsedMilliseconds;
+
+  static bool _shouldFire({int minGapMs = defaultCooldownMs}) {
     if (!enabled) return false;
-    final now = DateTime.now().millisecondsSinceEpoch;
+    final now = _nowMs();
     if (now - _lastMs < minGapMs) return false;
     _lastMs = now;
     return true;
   }
 
-  /// Standard button press — very light selection click.
-  static void tap() {
-    if (_shouldFire()) HapticFeedback.selectionClick();
+  static void _dispatch(HapticKind kind, {int minGapMs = defaultCooldownMs}) {
+    if (!_shouldFire(minGapMs: minGapMs)) return;
+    testObserver?.call(kind);
+    DiagnosticLog.instance.record('haptics', 'trigger kind=${kind.name}');
+    final isConfirm = kind == HapticKind.confirm ||
+        kind == HapticKind.heavy ||
+        kind == HapticKind.power;
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+      _channel.invokeMethod<Object?>('perform', {'kind': kind.name}).then(
+        (res) {
+          if (res is Map) {
+            final executed = res['executed'] == true;
+            DiagnosticLog.instance.record(
+              'haptics',
+              'native executed=$executed method=${res['method']} usage=${res['usage']} ms=${res['durationMs']} amp=${res['amplitude']} hasVib=${res['hasVibrator']} hasAmp=${res['hasAmplitudeControl']} osTouch=${res['systemTouchHaptics']} vibOn=${res['masterVibrateOn']} pwrSave=${res['powerSaveMode']} prim=${res['primitiveClickSupported']} sup=${res['effectSupported']} sdk=${res['sdkInt']}${res['error'] != null ? ' err=${res['error']}' : ''}',
+            );
+            if (!executed) _flutterFallback(isConfirm);
+          } else if (res == false) {
+            DiagnosticLog.instance.record('haptics', 'native returned false');
+            _flutterFallback(isConfirm);
+          }
+        },
+      ).catchError((Object e) {
+        DiagnosticLog.instance.record('haptics', 'channel error=$e');
+        _flutterFallback(isConfirm);
+      });
+      return;
+    }
+    _flutterFallback(isConfirm);
   }
+
+  static void _flutterFallback(bool isConfirm) {
+    if (isConfirm) {
+      HapticFeedback.lightImpact();
+    } else {
+      HapticFeedback.selectionClick();
+    }
+  }
+
+  /// Triggers a diagnostic pulse through the Android native Vibrator channel
+  /// with configurable [usage] (`physical_emulation`, `touch`, `media`,
+  /// `default`) and [mode] (`auto`, `predefined`, `primitive`).
+  static Future<Map<String, dynamic>> runDiagnosticTest({
+    String usage = 'physical_emulation',
+    String mode = 'auto',
+  }) async {
+    DiagnosticLog.instance.record(
+      'haptics',
+      'diagnostic testVibrate usage=$usage mode=$mode',
+    );
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+      try {
+        final raw = await _channel.invokeMethod<Object?>(
+          'testVibrate',
+          {'usage': usage, 'mode': mode},
+        );
+        if (raw is Map) {
+          final map = Map<String, dynamic>.from(raw);
+          DiagnosticLog.instance.record(
+            'haptics',
+            'testVibrate result: executed=${map['executed']} method=${map['method']} usage=${map['usage']} hasVib=${map['hasVibrator']} hasAmp=${map['hasAmplitudeControl']} osTouch=${map['systemTouchHaptics']} vibOn=${map['masterVibrateOn']} pwrSave=${map['powerSaveMode']} prim=${map['primitiveClickSupported']} sup=${map['effectSupported']} sdk=${map['sdkInt']} err=${map['error']}',
+          );
+          return map;
+        }
+      } catch (e) {
+        DiagnosticLog.instance.record('haptics', 'testVibrate error=$e');
+        HapticFeedback.mediumImpact();
+        return {'executed': false, 'method': 'exception', 'error': '$e'};
+      }
+    }
+    HapticFeedback.mediumImpact();
+    return {'executed': true, 'method': 'flutter_fallback'};
+  }
+
+  /// Standard button press — very light selection click.
+  static void tap() => _dispatch(HapticKind.tap);
 
   /// D-pad / navigation step — subtle selection click.
-  static void nav({int minGapMs = 45}) {
-    if (_shouldFire(minGapMs: minGapMs)) HapticFeedback.selectionClick();
-  }
+  static void nav({int minGapMs = defaultCooldownMs}) =>
+      _dispatch(HapticKind.nav, minGapMs: minGapMs);
 
   /// OK / confirm — gentle light impact.
-  static void confirm() {
-    if (_shouldFire()) HapticFeedback.lightImpact();
-  }
+  static void confirm() => _dispatch(HapticKind.confirm);
 
   /// Toggle / mode switch.
-  static void select() {
-    if (_shouldFire()) HapticFeedback.selectionClick();
-  }
+  static void select() => _dispatch(HapticKind.select);
 
   /// Important / destructive action.
-  static void heavy() {
-    if (_shouldFire()) HapticFeedback.lightImpact();
-  }
+  static void heavy() => _dispatch(HapticKind.heavy);
 
   /// Power button — subtle light impact (non-blocking).
-  static void power() {
-    if (_shouldFire()) HapticFeedback.lightImpact();
-  }
+  static void power() => _dispatch(HapticKind.power);
 }

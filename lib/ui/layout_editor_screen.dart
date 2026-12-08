@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:ui' show PointerDeviceKind;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
@@ -564,12 +565,11 @@ class _LayoutEditorScreenState extends State<LayoutEditorScreen> {
                   onRemove: _removeSelected,
                 ),
 
-              // Canvas area (portrait phone frame).
+              // Canvas area (portrait phone frame, adapts cleanly to compact/landscape viewports).
               Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-                  child: Center(
-                    child: AspectRatio(
+                child: LayoutBuilder(
+                  builder: (_, canvasBox) {
+                    final frame = AspectRatio(
                       aspectRatio: 9 / 15,
                       child: GlassPanel(
                         radius: AppTheme.rLg,
@@ -595,8 +595,20 @@ class _LayoutEditorScreenState extends State<LayoutEditorScreen> {
                                 onMoveExisting: _moveItem,
                               ),
                       ),
-                    ),
-                  ),
+                    );
+                    if (canvasBox.maxHeight < 260) {
+                      return SingleChildScrollView(
+                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                        child: Center(
+                          child: SizedBox(height: 360, child: frame),
+                        ),
+                      );
+                    }
+                    return Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                      child: Center(child: frame),
+                    );
+                  },
                 ),
               ),
 
@@ -760,7 +772,7 @@ class _PlacedEditTile extends StatelessWidget {
         : AppTheme.accent;
 
     return Container(
-      padding: const EdgeInsets.all(6),
+      padding: const EdgeInsets.all(4),
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(12),
         color: selected
@@ -772,23 +784,26 @@ class _PlacedEditTile extends StatelessWidget {
         ),
       ),
       child: Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 18, color: selected ? accent : AppTheme.textHi),
-            const SizedBox(height: 2),
-            Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: AppTheme.textHi,
-                fontSize: 10,
-                fontWeight: FontWeight.w600,
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 18, color: selected ? accent : AppTheme.textHi),
+              const SizedBox(height: 2),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: AppTheme.textHi,
+                  fontSize: 10,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -913,9 +928,28 @@ class _MiniChip extends StatelessWidget {
   }
 }
 
-class _ControlPalette extends StatelessWidget {
+class _PaletteScrollBehavior extends MaterialScrollBehavior {
+  const _PaletteScrollBehavior();
+
+  @override
+  Set<PointerDeviceKind> get dragDevices => const {
+        PointerDeviceKind.touch,
+        PointerDeviceKind.mouse,
+        PointerDeviceKind.trackpad,
+        PointerDeviceKind.stylus,
+      };
+}
+
+class _ControlPalette extends StatefulWidget {
   final ValueChanged<GridControlType> onTapType;
   const _ControlPalette({required this.onTapType});
+
+  @override
+  State<_ControlPalette> createState() => _ControlPaletteState();
+}
+
+class _ControlPaletteState extends State<_ControlPalette> {
+  final ScrollController _scrollCtrl = ScrollController();
 
   static final List<GridControlType> _orderedTypes = [
     GridControlType.customButton,
@@ -930,6 +964,12 @@ class _ControlPalette extends StatelessWidget {
   ];
 
   @override
+  void dispose() {
+    _scrollCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     return GlassPanel(
       radius: AppTheme.rLg,
@@ -938,75 +978,105 @@ class _ControlPalette extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          const Text(
-            'CONTROL PALETTE (TAP OR DRAG)',
-            style: TextStyle(
-              color: AppTheme.textLo,
-              fontSize: 10.5,
-              fontWeight: FontWeight.w700,
-              letterSpacing: 1.1,
-            ),
+          const Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'CONTROL PALETTE (TAP OR DRAG)',
+                  style: TextStyle(
+                    color: AppTheme.textLo,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 1.1,
+                  ),
+                ),
+              ),
+              Text(
+                'Swipe ↔ · Drag ↑',
+                style: TextStyle(
+                  color: AppTheme.textLo,
+                  fontSize: 10,
+                ),
+              ),
+            ],
           ),
           const SizedBox(height: 8),
           SizedBox(
-            height: 64,
-            child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              itemCount: _orderedTypes.length,
-              separatorBuilder: (_, _) => const SizedBox(width: 8),
-              itemBuilder: (_, i) {
-                final type = _orderedTypes[i];
-                final chip = GestureDetector(
-                  onTap: () => onTapType(type),
-                  child: Container(
-                    width: 78,
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 6, vertical: 6),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(12),
-                      color: type == GridControlType.customButton
-                          ? AppTheme.accent.withValues(alpha: 0.16)
-                          : AppTheme.glassTint,
-                      border: Border.all(
-                        color: type == GridControlType.customButton
-                            ? AppTheme.accent
-                            : AppTheme.glassStroke,
-                      ),
+            height: 70,
+            child: ScrollConfiguration(
+              behavior: const _PaletteScrollBehavior(),
+              child: Scrollbar(
+                controller: _scrollCtrl,
+                thumbVisibility: true,
+                thickness: 3,
+                radius: const Radius.circular(2),
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: ListView.separated(
+                    controller: _scrollCtrl,
+                    scrollDirection: Axis.horizontal,
+                    physics: const BouncingScrollPhysics(
+                      parent: AlwaysScrollableScrollPhysics(),
                     ),
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Icon(
-                          _paletteIcon(type),
-                          size: 18,
-                          color: type == GridControlType.customButton
-                              ? AppTheme.accent
-                              : AppTheme.textHi,
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          type.defaultLabel,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: AppTheme.textHi,
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w600,
+                    itemCount: _orderedTypes.length,
+                    separatorBuilder: (_, _) => const SizedBox(width: 8),
+                    itemBuilder: (_, i) {
+                      final type = _orderedTypes[i];
+                      final chip = GestureDetector(
+                        onTap: () => widget.onTapType(type),
+                        child: Container(
+                          width: 78,
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 6, vertical: 6),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(12),
+                            color: type == GridControlType.customButton
+                                ? AppTheme.accent.withValues(alpha: 0.16)
+                                : AppTheme.glassTint,
+                            border: Border.all(
+                              color: type == GridControlType.customButton
+                                  ? AppTheme.accent
+                                  : AppTheme.glassStroke,
+                            ),
+                          ),
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(
+                                _paletteIcon(type),
+                                size: 18,
+                                color: type == GridControlType.customButton
+                                    ? AppTheme.accent
+                                    : AppTheme.textHi,
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                type.defaultLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: AppTheme.textHi,
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
-                      ],
-                    ),
+                      );
+                      return Draggable<GridControlType>(
+                        affinity: Axis.vertical,
+                        data: type,
+                        feedback: Material(
+                          color: Colors.transparent,
+                          child: Opacity(opacity: 0.9, child: chip),
+                        ),
+                        child: chip,
+                      );
+                    },
                   ),
-                );
-                return Draggable<GridControlType>(
-                  data: type,
-                  feedback: Material(
-                    color: Colors.transparent,
-                    child: Opacity(opacity: 0.9, child: chip),
-                  ),
-                  child: chip,
-                );
-              },
+                ),
+              ),
             ),
           ),
         ],

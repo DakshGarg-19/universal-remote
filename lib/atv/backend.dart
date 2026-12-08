@@ -1,7 +1,12 @@
-import 'messages.dart' show RemoteTextFieldStatus;
+import 'messages.dart' show RemoteTextFieldStatus, RemoteVoiceEvent;
 import 'remote_client.dart' show RemoteConnectionState;
 
-export 'messages.dart' show RemoteTextFieldStatus;
+export 'messages.dart'
+    show
+        RemoteTextFieldStatus,
+        RemoteVoiceBeginEvent,
+        RemoteVoiceEndEvent,
+        RemoteVoiceEvent;
 export 'remote_client.dart' show RemoteConnectionState, RemoteNotPairedException;
 
 /// The control protocols the app supports.
@@ -93,4 +98,14 @@ abstract interface class ImeCapableBackend {
     required int replaceEnd,
     required String text,
   });
+  void invalidateIme();
+}
+
+/// Optional capability for backends that support TV-initiated (passive) and
+/// client-initiated (active) native voice sessions.
+abstract interface class VoiceSessionBackend {
+  Stream<RemoteVoiceEvent> get voiceEventStream;
+  int get activeVoiceSampleRate;
+  void acceptVoiceSession(int sessionId, {int sampleRate = 8000});
+  void rejectVoiceSession(int sessionId);
 }

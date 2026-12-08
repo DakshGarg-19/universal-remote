@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../../atv/atv_controller.dart';
+import '../../atv/diagnostics.dart';
 import '../../atv/key_codes.dart';
 import '../../atv/remote_client.dart';
 import '../../i18n/strings.dart';
@@ -51,6 +53,7 @@ class UserCustomLayoutView extends StatelessWidget {
       _previewFeedback(context, label);
       return;
     }
+    CommandLatencyTracker.instance.markUiPress(keyCode);
     controller.sendKey(keyCode);
   }
 
@@ -195,20 +198,23 @@ class _GridControlTile extends StatelessWidget {
           label: s.ok,
           accent: AppTheme.accent,
           haptic: HapticStyle.confirm,
+          triggerOnDown: true,
           onTap: () => onSendKey(KeyCode.dpadCenter, s.ok),
         );
       case GridControlType.back:
         return _GridActionTile(
           icon: Icons.arrow_back_rounded,
           label: s.back,
-          haptic: HapticStyle.nav,
+          haptic: HapticStyle.confirm,
+          triggerOnDown: true,
           onTap: () => onSendKey(KeyCode.back, s.back),
         );
       case GridControlType.home:
         return _GridActionTile(
           icon: Icons.home_rounded,
           label: s.home,
-          haptic: HapticStyle.tap,
+          haptic: HapticStyle.confirm,
+          triggerOnDown: true,
           onTap: () => onSendKey(KeyCode.home, s.home),
         );
       case GridControlType.volumeUp:
@@ -232,6 +238,7 @@ class _GridControlTile extends StatelessWidget {
           icon: Icons.volume_off_rounded,
           label: s.mute,
           haptic: HapticStyle.tap,
+          triggerOnDown: true,
           onTap: () => onSendKey(KeyCode.mute, s.mute),
         );
       case GridControlType.textInput:
@@ -290,6 +297,7 @@ class _GridControlTile extends StatelessWidget {
           icon: Icons.live_tv_rounded,
           label: s.guide,
           haptic: HapticStyle.tap,
+          triggerOnDown: true,
           onTap: () => onSendKey(KeyCode.guide, s.guide),
         );
       case GridControlType.input:
@@ -297,6 +305,7 @@ class _GridControlTile extends StatelessWidget {
           icon: Icons.input_rounded,
           label: s.input,
           haptic: HapticStyle.tap,
+          triggerOnDown: true,
           onTap: () => onSendKey(KeyCode.input, s.input),
         );
       case GridControlType.info:
@@ -304,6 +313,7 @@ class _GridControlTile extends StatelessWidget {
           icon: Icons.info_outline_rounded,
           label: s.info,
           haptic: HapticStyle.tap,
+          triggerOnDown: true,
           onTap: () => onSendKey(KeyCode.info, s.info),
         );
       case GridControlType.tvSettings:
@@ -311,6 +321,7 @@ class _GridControlTile extends StatelessWidget {
           icon: Icons.settings_input_component_rounded,
           label: 'TV Setup',
           haptic: HapticStyle.tap,
+          triggerOnDown: true,
           onTap: () => onSendKey(KeyCode.settings, 'TV Settings'),
         );
       case GridControlType.playPause:
@@ -318,6 +329,7 @@ class _GridControlTile extends StatelessWidget {
           icon: Icons.play_arrow_rounded,
           label: 'Play',
           haptic: HapticStyle.tap,
+          triggerOnDown: true,
           onTap: () => onSendKey(KeyCode.mediaPlayPause, 'Play/Pause'),
         );
     }
@@ -330,7 +342,8 @@ class _GridActionTile extends StatelessWidget {
   final Color? accent;
   final HapticStyle haptic;
   final bool repeatOnHold;
-  final VoidCallback onTap;
+  final bool triggerOnDown;
+  final VoidCallback? onTap;
 
   const _GridActionTile({
     required this.icon,
@@ -338,7 +351,8 @@ class _GridActionTile extends StatelessWidget {
     this.accent,
     this.haptic = HapticStyle.tap,
     this.repeatOnHold = false,
-    required this.onTap,
+    this.triggerOnDown = false,
+    this.onTap,
   });
 
   @override
@@ -385,17 +399,24 @@ class _GridActionTile extends StatelessWidget {
       ),
     );
 
+    if (onTap == null) return body;
     return Semantics(
       button: true,
       label: label,
       child: repeatOnHold
-          ? HoldRepeat(onTrigger: onTap, haptic: haptic, child: body)
-          : Pressable(onTap: onTap, haptic: haptic, scale: 0.94, child: body),
+          ? HoldRepeat(onTrigger: onTap!, haptic: haptic, child: body)
+          : Pressable(
+              onTap: onTap,
+              haptic: haptic,
+              scale: 0.94,
+              triggerOnDown: triggerOnDown,
+              child: body,
+            ),
     );
   }
 }
 
-class _GridMicButton extends StatelessWidget {
+class _GridMicButton extends StatefulWidget {
   final AtvController controller;
   final bool previewMode;
   final void Function(String label) onPreview;
@@ -407,43 +428,86 @@ class _GridMicButton extends StatelessWidget {
   });
 
   @override
+  State<_GridMicButton> createState() => _GridMicButtonState();
+}
+
+class _GridMicButtonState extends State<_GridMicButton> {
+  Timer? _holdTimer;
+  bool _pointerActive = false;
+  bool _holdTriggered = false;
+
+  @override
+  void dispose() {
+    _holdTimer?.cancel();
+    super.dispose();
+  }
+
+  void _onDown(PointerDownEvent _) {
+    _holdTimer?.cancel();
+    _pointerActive = true;
+    _holdTriggered = false;
+    Haptics.confirm();
+    _holdTimer = Timer(const Duration(milliseconds: 180), () {
+      if (!_pointerActive) return;
+      _holdTriggered = true;
+      if (widget.previewMode) {
+        widget.onPreview('Hold to Speak (TV Voice)');
+        return;
+      }
+      widget.controller.startHoldVoice();
+    });
+  }
+
+  void _onUp(PointerUpEvent _) {
+    if (!_pointerActive) return;
+    _pointerActive = false;
+    _holdTimer?.cancel();
+    _holdTimer = null;
+    if (_holdTriggered) {
+      _holdTriggered = false;
+      if (!widget.previewMode) widget.controller.endHoldVoice();
+    } else {
+      if (widget.previewMode) {
+        widget.onPreview('Native TV Voice');
+        return;
+      }
+      widget.controller.toggleNativeVoice();
+    }
+  }
+
+  void _onCancel(PointerCancelEvent _) {
+    if (!_pointerActive) return;
+    _pointerActive = false;
+    _holdTimer?.cancel();
+    _holdTimer = null;
+    if (_holdTriggered) {
+      _holdTriggered = false;
+      if (!widget.previewMode) widget.controller.cancelHoldVoice();
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final voiceMode =
         context.select<AtvController, VoiceMode>((x) => x.voiceMode);
     final active = voiceMode != VoiceMode.idle;
-    final accent = voiceMode == VoiceMode.phoneDictation
-        ? AppTheme.accent2
-        : (active ? AppTheme.accent : null);
+    final accent = voiceMode == VoiceMode.activeHold ||
+            voiceMode == VoiceMode.passiveTv
+        ? AppTheme.accent
+        : (active ? AppTheme.danger : AppTheme.accent);
 
     return Semantics(
       button: true,
-      label: 'Voice · Tap TV / Hold Dictate',
-      child: GestureDetector(
-        onLongPressStart: (_) {
-          Haptics.confirm();
-          if (previewMode) {
-            onPreview('Hold to Dictate');
-            return;
-          }
-          controller.startPhoneDictation();
-        },
-        onLongPressEnd: (_) {
-          if (!previewMode) controller.finishPhoneDictation();
-        },
-        onLongPressCancel: () {
-          if (!previewMode) controller.cancelPhoneDictation();
-        },
+      label: 'Voice · Hold to Speak / Tap to Start',
+      child: Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerDown: _onDown,
+        onPointerUp: _onUp,
+        onPointerCancel: _onCancel,
         child: _GridActionTile(
           icon: active ? Icons.mic_rounded : Icons.mic_none_rounded,
           label: active ? 'Listening' : 'Voice',
-          accent: accent ?? AppTheme.accent,
-          onTap: () {
-            if (previewMode) {
-              onPreview('Native TV Voice');
-              return;
-            }
-            controller.toggleNativeVoice();
-          },
+          accent: accent,
         ),
       ),
     );
@@ -610,6 +674,7 @@ class _GridDpad extends StatelessWidget {
                       glow: AppTheme.accent,
                       scale: 0.9,
                       haptic: HapticStyle.confirm,
+                      triggerOnDown: true,
                       child: Container(
                         width: okSize,
                         height: okSize,

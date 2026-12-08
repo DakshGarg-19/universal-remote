@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../atv/atv_controller.dart';
+import '../atv/diagnostics.dart';
 import '../atv/key_codes.dart';
 import '../atv/remote_client.dart';
 import '../i18n/strings.dart';
@@ -48,7 +50,6 @@ class _RemoteScreenState extends State<RemoteScreen>
   }
 
   void _openTextInput(AtvController c) {
-    Haptics.tap();
     showModalBottomSheet(
       context: context,
       backgroundColor: Colors.transparent,
@@ -58,7 +59,6 @@ class _RemoteScreenState extends State<RemoteScreen>
   }
 
   void _openQuickAccess(AtvController c) {
-    Haptics.tap();
     showModalBottomSheet(
       context: context,
       backgroundColor: Colors.transparent,
@@ -235,7 +235,6 @@ class _Header extends StatelessWidget {
             size: 42,
             iconSize: 20,
             onTap: () {
-              Haptics.tap();
               Navigator.of(context).push(
                 MaterialPageRoute(builder: (_) => const SettingsScreen()),
               );
@@ -657,26 +656,97 @@ class _TextInputSheet extends StatefulWidget {
 
 class _TextInputSheetState extends State<_TextInputSheet> {
   late final TextEditingController _controller;
-  String _previous = '';
 
   @override
   void initState() {
     super.initState();
-    final initial = widget.c.imeStatus?.value ?? '';
-    _previous = initial;
+    final initial = widget.c.textInputValue.isNotEmpty
+        ? widget.c.textInputValue
+        : (widget.c.imeStatus?.value ?? '');
+    if (initial.isNotEmpty && widget.c.textInputValue.isEmpty) {
+      widget.c.textInputValue = initial;
+    }
     _controller = TextEditingController(text: initial);
     _controller.selection = TextSelection.collapsed(offset: initial.length);
+    widget.c.addListener(_onControllerChanged);
   }
 
   @override
   void dispose() {
+    widget.c.removeListener(_onControllerChanged);
     _controller.dispose();
     super.dispose();
   }
 
+  void _onControllerChanged() {
+    if (!mounted) return;
+    final authText = widget.c.textInputValue;
+    if (authText != _controller.text) {
+      _controller.value = TextEditingValue(
+        text: authText,
+        selection: TextSelection.collapsed(offset: authText.length),
+      );
+      setState(() {});
+    }
+  }
+
   void _onChanged(String value) {
-    widget.c.syncTextInput(previous: _previous, current: value);
-    _previous = value;
+    widget.c.updateTextInput(value);
+    setState(() {});
+  }
+
+  void _backspaceAtCursor() {
+    Haptics.tap();
+    final cur = _controller.text;
+    if (cur.isEmpty) {
+      widget.c.backspace();
+      return;
+    }
+    final sel = _controller.selection;
+    int start = sel.isValid ? sel.start : cur.length;
+    int end = sel.isValid ? sel.end : cur.length;
+    if (start == end) {
+      if (start == 0) {
+        widget.c.backspace();
+        return;
+      }
+      // Step back safely by UTF-16 code unit / surrogate pair.
+      final before = cur.substring(0, start).characters.skipLast(1).toString();
+      final next = '$before${cur.substring(end)}';
+      _controller.value = TextEditingValue(
+        text: next,
+        selection: TextSelection.collapsed(offset: before.length),
+      );
+      _onChanged(next);
+    } else {
+      final s = start < end ? start : end;
+      final e = start < end ? end : start;
+      final next = cur.replaceRange(s, e, '');
+      _controller.value = TextEditingValue(
+        text: next,
+        selection: TextSelection.collapsed(offset: s),
+      );
+      _onChanged(next);
+    }
+  }
+
+  Future<void> _toggleSheetDictation() async {
+    Haptics.confirm();
+    if (widget.c.voiceMode == VoiceMode.phoneDictation) {
+      await widget.c.finishPhoneDictation();
+      return;
+    }
+    final ok = await widget.c.startPhoneDictation();
+    if (!mounted) return;
+    if (!ok && widget.c.lastError != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(widget.c.lastError!),
+          backgroundColor: AppTheme.danger.withValues(alpha: 0.92),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    }
   }
 
   @override
@@ -684,134 +754,185 @@ class _TextInputSheetState extends State<_TextInputSheet> {
     final bottom = MediaQuery.of(context).viewInsets.bottom;
     final ime = context
         .select<AtvController, RemoteTextFieldStatus?>((c) => c.imeStatus);
+    final connected = context.select<AtvController, bool>((c) => c.isConnected);
+    final voiceMode =
+        context.select<AtvController, VoiceMode>((c) => c.voiceMode);
+    final partial =
+        context.select<AtvController, String>((c) => c.dictationPartial);
+    final replaceMode =
+        context.select<AtvController, bool>((c) => c.dictationReplaceMode);
+    final dictating = voiceMode == VoiceMode.phoneDictation;
+
     return Padding(
       padding: EdgeInsets.only(bottom: bottom),
       child: GlassPanel(
         radius: AppTheme.rLg,
         tint: AppTheme.bg1,
         padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Center(
-              child: Container(
-                width: 40,
-                height: 4,
-                margin: const EdgeInsets.only(bottom: 14),
-                decoration: BoxDecoration(
-                  color: AppTheme.glassStroke,
-                  borderRadius: BorderRadius.circular(2),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Center(
+                child: Container(
+                  width: 40,
+                  height: 4,
+                  margin: const EdgeInsets.only(bottom: 14),
+                  decoration: BoxDecoration(
+                    color: AppTheme.glassStroke,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
                 ),
               ),
-            ),
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    ime != null && ime.label.isNotEmpty
-                        ? ime.label
-                        : S.of(context).typeOnTv,
-                    style: const TextStyle(
-                      color: AppTheme.textHi,
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: (ime != null ? AppTheme.success : AppTheme.accent2)
-                        .withValues(alpha: 0.16),
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: Text(
-                    ime != null ? 'TV IME synced' : 'Direct key input',
-                    style: TextStyle(
-                      color: ime != null ? AppTheme.success : AppTheme.textMid,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _controller,
-              autofocus: true,
-              keyboardType: TextInputType.text,
-              style: const TextStyle(color: AppTheme.textHi),
-              onChanged: _onChanged,
-              textInputAction: TextInputAction.search,
-              onSubmitted: (_) {
-                Haptics.confirm();
-                widget.c.enter();
-                Navigator.pop(context);
-              },
-              decoration: InputDecoration(
-                hintText: S.of(context).searchOrType,
-                hintStyle: const TextStyle(color: AppTheme.textLo),
-                filled: true,
-                fillColor: Colors.black.withValues(alpha: 0.25),
-                suffixIcon: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (_controller.text.isNotEmpty)
-                      IconButton(
-                        icon: const Icon(Icons.close_rounded,
-                            color: AppTheme.textMid, size: 18),
-                        tooltip: 'Clear',
-                        onPressed: () {
-                          Haptics.tap();
-                          _controller.clear();
-                          _onChanged('');
-                          setState(() {});
-                        },
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      ime != null && ime.label.isNotEmpty
+                          ? ime.label
+                          : S.of(context).typeOnTv,
+                      style: const TextStyle(
+                        color: AppTheme.textHi,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
                       ),
-                    IconButton(
-                      icon: const Icon(Icons.backspace_outlined,
-                          color: AppTheme.textMid),
-                      onPressed: () {
-                        Haptics.tap();
-                        if (_controller.text.isNotEmpty) {
-                          final next = _controller.text
-                              .substring(0, _controller.text.length - 1);
-                          _controller.text = next;
-                          _controller.selection =
-                              TextSelection.collapsed(offset: next.length);
-                          _onChanged(next);
-                          setState(() {});
-                        } else {
-                          widget.c.backspace();
-                        }
+                    ),
+                  ),
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: (!connected
+                              ? AppTheme.danger
+                              : (ime != null
+                                  ? AppTheme.success
+                                  : AppTheme.accent2))
+                          .withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      !connected
+                          ? 'Disconnected'
+                          : (ime != null ? 'TV IME synced' : 'Direct key input'),
+                      style: TextStyle(
+                        color: !connected
+                            ? AppTheme.danger
+                            : (ime != null
+                                ? AppTheme.success
+                                : AppTheme.textMid),
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _controller,
+                autofocus: true,
+                keyboardType: TextInputType.text,
+                style: const TextStyle(color: AppTheme.textHi),
+                onChanged: _onChanged,
+                textInputAction: TextInputAction.search,
+                onSubmitted: (_) async {
+                  Haptics.confirm();
+                  await widget.c.submitTextInput();
+                  if (context.mounted) Navigator.pop(context);
+                },
+                decoration: InputDecoration(
+                  hintText: S.of(context).searchOrType,
+                  hintStyle: const TextStyle(color: AppTheme.textLo),
+                  filled: true,
+                  fillColor: Colors.black.withValues(alpha: 0.25),
+                  suffixIcon: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (_controller.text.isNotEmpty)
+                        IconButton(
+                          icon: const Icon(Icons.close_rounded,
+                              color: AppTheme.textMid, size: 18),
+                          tooltip: 'Clear',
+                          onPressed: () {
+                            Haptics.tap();
+                            _controller.clear();
+                            widget.c.clearTextInput();
+                            setState(() {});
+                          },
+                        ),
+                      IconButton(
+                        icon: const Icon(Icons.backspace_outlined,
+                            color: AppTheme.textMid),
+                        tooltip: 'Backspace',
+                        onPressed: _backspaceAtCursor,
+                      ),
+                    ],
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(AppTheme.rSm),
+                    borderSide: const BorderSide(color: AppTheme.glassStroke),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(AppTheme.rSm),
+                    borderSide:
+                        const BorderSide(color: AppTheme.accent, width: 1.5),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: connected ? _toggleSheetDictation : null,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor:
+                          dictating ? AppTheme.accent : AppTheme.textHi,
+                      side: BorderSide(
+                        color: dictating ? AppTheme.accent : AppTheme.glassStroke,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(AppTheme.rSm),
+                      ),
+                    ),
+                    icon: Icon(
+                      dictating ? Icons.stop_rounded : Icons.mic_none_rounded,
+                      size: 18,
+                    ),
+                    label: Text(dictating ? 'Finish Dictation' : 'Dictate Text'),
+                  ),
+                  const SizedBox(width: 8),
+                  if (_controller.text.isNotEmpty)
+                    ChoiceChip(
+                      label: Text(replaceMode ? 'Replace' : 'Append'),
+                      selected: replaceMode,
+                      onSelected: (v) {
+                        Haptics.select();
+                        widget.c.setDictationReplaceMode(v);
                       },
                     ),
-                  ],
-                ),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(AppTheme.rSm),
-                  borderSide: const BorderSide(color: AppTheme.glassStroke),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(AppTheme.rSm),
-                  borderSide:
-                      const BorderSide(color: AppTheme.accent, width: 1.5),
-                ),
+                ],
               ),
-            ),
-            const SizedBox(height: 12),
-            GradientButton(
-              label: S.of(context).done,
-              icon: Icons.check_rounded,
-              onTap: () {
-                widget.c.enter();
-                Navigator.pop(context);
-              },
-            ),
-          ],
+              if (dictating && partial.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Text(
+                  'Hearing: "$partial"',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: AppTheme.accent, fontSize: 12),
+                ),
+              ],
+              const SizedBox(height: 12),
+              GradientButton(
+                label: S.of(context).done,
+                icon: Icons.check_rounded,
+                onTap: () async {
+                  await widget.c.submitTextInput();
+                  if (context.mounted) Navigator.pop(context);
+                },
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -841,9 +962,13 @@ class _MicButtonState extends State<_MicButton>
     vsync: this,
     duration: const Duration(milliseconds: 900),
   );
+  Timer? _holdTimer;
+  bool _pointerActive = false;
+  bool _holdTriggered = false;
 
   @override
   void dispose() {
+    _holdTimer?.cancel();
     _pulse.dispose();
     super.dispose();
   }
@@ -860,30 +985,57 @@ class _MicButtonState extends State<_MicButton>
   }
 
   Future<void> _onTap() async {
-    Haptics.confirm();
-    final wasNative = widget.c.voiceMode == VoiceMode.nativeTv;
+    final wasActive = widget.c.voiceMode == VoiceMode.nativeTv ||
+        widget.c.voiceMode == VoiceMode.passiveTv;
     final ok = await widget.c.toggleNativeVoice();
     if (!mounted) return;
-    if (!wasNative && !ok && widget.c.lastError != null) {
-      _showVoiceError(widget.c.lastError!, showTextFallback: false);
+    if (!wasActive && !ok && widget.c.lastError != null) {
+      _showVoiceError(widget.c.lastError!, showTextFallback: true);
     }
   }
 
-  Future<void> _onHoldStart(LongPressStartDetails _) async {
-    Haptics.confirm();
-    final ok = await widget.c.startPhoneDictation();
+  Future<void> _startHold() async {
+    final ok = await widget.c.startHoldVoice();
     if (!mounted) return;
     if (!ok && widget.c.lastError != null) {
       _showVoiceError(widget.c.lastError!, showTextFallback: true);
     }
   }
 
-  Future<void> _onHoldEnd(LongPressEndDetails _) async {
-    await widget.c.finishPhoneDictation();
+  void _handlePointerDown(PointerDownEvent _) {
+    _holdTimer?.cancel();
+    _pointerActive = true;
+    _holdTriggered = false;
+    Haptics.confirm();
+    _holdTimer = Timer(const Duration(milliseconds: 180), () {
+      if (!_pointerActive) return;
+      _holdTriggered = true;
+      _startHold();
+    });
   }
 
-  Future<void> _onHoldCancel() async {
-    await widget.c.cancelPhoneDictation();
+  Future<void> _handlePointerUp(PointerUpEvent _) async {
+    if (!_pointerActive) return;
+    _pointerActive = false;
+    _holdTimer?.cancel();
+    _holdTimer = null;
+    if (_holdTriggered) {
+      _holdTriggered = false;
+      await widget.c.endHoldVoice();
+    } else {
+      await _onTap();
+    }
+  }
+
+  Future<void> _handlePointerCancel(PointerCancelEvent _) async {
+    if (!_pointerActive) return;
+    _pointerActive = false;
+    _holdTimer?.cancel();
+    _holdTimer = null;
+    if (_holdTriggered) {
+      _holdTriggered = false;
+      await widget.c.cancelHoldVoice();
+    }
   }
 
   void _showVoiceError(String message, {required bool showTextFallback}) {
@@ -912,72 +1064,70 @@ class _MicButtonState extends State<_MicButton>
     final mode = context.select<AtvController, VoiceMode>((c) => c.voiceMode);
     _syncPulse(mode);
     final active = mode != VoiceMode.idle;
-    final isHold = mode == VoiceMode.phoneDictation;
+    final isHold = mode == VoiceMode.activeHold;
+    final isPassive = mode == VoiceMode.passiveTv;
     return Semantics(
       button: true,
       label: S.of(context).mic,
       hint: active
           ? (isHold
-              ? 'Release to insert dictated text'
+              ? 'Streaming voice to TV — release to send'
               : 'Tap to stop TV voice search')
-          : 'Tap for TV voice search, hold to dictate text',
-      child: Tooltip(
-        message: 'Tap: TV voice · Hold: Dictate',
-        child: GestureDetector(
-          onTap: _onTap,
-          onLongPressStart: _onHoldStart,
-          onLongPressEnd: _onHoldEnd,
-          onLongPressCancel: _onHoldCancel,
-          child: AnimatedBuilder(
-            animation: _pulse,
-            builder: (context, _) {
-              final glow = !active
-                  ? AppTheme.accent2
-                  : (isHold ? AppTheme.accent2 : AppTheme.danger);
-              final pulse = active ? (0.45 + _pulse.value * 0.5) : 0.35;
-              return Container(
-                width: s,
-                height: s,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  gradient: !active
-                      ? const LinearGradient(
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
-                          colors: [Color(0x1AFFFFFF), Color(0x0DFFFFFF)],
-                        )
-                      : LinearGradient(
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
-                          colors: isHold
-                              ? const [Color(0xFF8B5CF6), Color(0xFF23DDF5)]
-                              : const [Color(0xFFFF5C73), Color(0xFFFF8A5C)],
-                        ),
-                  border: Border.all(color: AppTheme.glassStroke, width: 1),
-                  boxShadow: [
-                    BoxShadow(
-                      color: glow.withValues(alpha: pulse),
-                      blurRadius: active ? 24 : 16,
-                      spreadRadius: active ? _pulse.value * 3 : -2,
-                    ),
-                  ],
-                ),
-                child: Icon(
-                  active ? Icons.mic_rounded : Icons.mic_none_rounded,
-                  size: s * 0.45,
-                  color: active ? Colors.white : AppTheme.textHi,
-                ),
-              );
-            },
-          ),
+          : 'Hold to speak to TV, or tap to start TV voice search',
+      child: Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerDown: _handlePointerDown,
+        onPointerUp: _handlePointerUp,
+        onPointerCancel: _handlePointerCancel,
+        child: AnimatedBuilder(
+          animation: _pulse,
+          builder: (context, _) {
+            final glow = !active
+                ? AppTheme.accent2
+                : (isHold || isPassive ? AppTheme.accent : AppTheme.danger);
+            final pulse = active ? (0.45 + _pulse.value * 0.5) : 0.35;
+            return Container(
+              width: s,
+              height: s,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                gradient: !active
+                    ? const LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [Color(0x1AFFFFFF), Color(0x0DFFFFFF)],
+                      )
+                    : LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: isHold
+                            ? const [Color(0xFF5B8CFF), Color(0xFF3DD68C)]
+                            : const [Color(0xFFFF5C73), Color(0xFFFF8A5C)],
+                      ),
+                border: Border.all(color: AppTheme.glassStroke, width: 1),
+                boxShadow: [
+                  BoxShadow(
+                    color: glow.withValues(alpha: pulse),
+                    blurRadius: active ? 24 : 16,
+                    spreadRadius: active ? _pulse.value * 3 : -2,
+                  ),
+                ],
+              ),
+              child: Icon(
+                active ? Icons.mic_rounded : Icons.mic_none_rounded,
+                size: s * 0.45,
+                color: active ? Colors.white : AppTheme.textHi,
+              ),
+            );
+          },
         ),
       ),
     );
   }
 }
 
-/// Bottom overlay shown while either Mode A (TV Voice) or Mode B (Phone
-/// Dictation) is active.
+/// Bottom overlay shown while passive TV voice, active hold-to-speak, tap TV
+/// voice, or phone dictation is active.
 class _ListeningOverlay extends StatelessWidget {
   const _ListeningOverlay();
 
@@ -991,10 +1141,14 @@ class _ListeningOverlay extends StatelessWidget {
     final c = context.read<AtvController>();
 
     final active = mode != VoiceMode.idle;
+    final isHold = mode == VoiceMode.activeHold;
+    final isPassive = mode == VoiceMode.passiveTv;
     final isDictation = mode == VoiceMode.phoneDictation;
     final tint = isDictation
         ? AppTheme.accent2.withValues(alpha: 0.2)
-        : AppTheme.danger.withValues(alpha: 0.16);
+        : (isHold || isPassive
+            ? AppTheme.accent.withValues(alpha: 0.2)
+            : AppTheme.danger.withValues(alpha: 0.16));
 
     return AnimatedSwitcher(
       duration: const Duration(milliseconds: 220),
@@ -1036,8 +1190,10 @@ class _ListeningOverlay extends StatelessWidget {
                               isDictation
                                   ? (partial.isNotEmpty
                                       ? '"$partial"'
-                                      : 'Release mic to insert into TV')
-                                  : 'Tap mic or Stop when finished',
+                                      : 'Speak to insert into text box')
+                                  : (isHold
+                                      ? 'Streaming audio — release mic when done'
+                                      : 'Streaming audio to TV — tap Stop to end'),
                               maxLines: 2,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
@@ -1048,7 +1204,7 @@ class _ListeningOverlay extends StatelessWidget {
                           ],
                         ),
                       ),
-                      if (!isDictation) ...[
+                      if (!isHold) ...[
                         const SizedBox(width: 12),
                         TextButton(
                           onPressed: () {
@@ -1128,6 +1284,11 @@ class _WaveformState extends State<_Waveform>
   }
 }
 
+void _dispatchKey(AtvController c, int keyCode) {
+  CommandLatencyTracker.instance.markUiPress(keyCode);
+  c.sendKey(keyCode);
+}
+
 /// Classic TV-remote layout:
 /// - top utility row (power / guide / input / home — 3D button removed)
 /// - large circular D-pad with OK center and arrows, plus corner keys
@@ -1157,26 +1318,30 @@ class _ClassicLayout extends StatelessWidget {
               glowColor: AppTheme.danger,
               iconColor: AppTheme.danger,
               haptic: HapticStyle.power,
-              onTap: () => c.sendKey(KeyCode.power),
+              onTap: () => _dispatchKey(c, KeyCode.power),
               tooltip: s.power,
             ),
             GlassIconButton(
               icon: Icons.menu_book_rounded,
               size: 52,
-              onTap: () => c.sendKey(KeyCode.guide),
+              triggerOnDown: true,
+              onTap: () => _dispatchKey(c, KeyCode.guide),
               tooltip: s.guide,
             ),
             GlassIconButton(
               icon: Icons.input_rounded,
               size: 52,
-              onTap: () => c.sendKey(KeyCode.input),
+              triggerOnDown: true,
+              onTap: () => _dispatchKey(c, KeyCode.input),
               tooltip: s.input,
             ),
             GlassIconButton(
               icon: Icons.home_rounded,
               size: 52,
               glowColor: AppTheme.accent,
-              onTap: () => c.sendKey(KeyCode.home),
+              haptic: HapticStyle.confirm,
+              triggerOnDown: true,
+              onTap: () => _dispatchKey(c, KeyCode.home),
               tooltip: s.home,
             ),
           ],
@@ -1200,8 +1365,8 @@ class _ClassicLayout extends StatelessWidget {
                 child: _VRocker(
                   icon: Icons.volume_up_rounded,
                   label: s.volShort,
-                  onUp: () => c.sendKey(KeyCode.volumeUp),
-                  onDown: () => c.sendKey(KeyCode.volumeDown),
+                  onUp: () => _dispatchKey(c, KeyCode.volumeUp),
+                  onDown: () => _dispatchKey(c, KeyCode.volumeDown),
                 ),
               ),
               // Center column: Mute · Text Input · Mic.
@@ -1212,7 +1377,8 @@ class _ClassicLayout extends StatelessWidget {
                     GlassIconButton(
                       icon: Icons.volume_off_rounded,
                       size: 52,
-                      onTap: () => c.sendKey(KeyCode.volumeMute),
+                      triggerOnDown: true,
+                      onTap: () => _dispatchKey(c, KeyCode.volumeMute),
                       tooltip: s.mute,
                     ),
                     GlassIconButton(
@@ -1235,8 +1401,8 @@ class _ClassicLayout extends StatelessWidget {
                 child: _VRocker(
                   icon: Icons.live_tv_rounded,
                   label: s.chShort,
-                  onUp: () => c.sendKey(KeyCode.channelUp),
-                  onDown: () => c.sendKey(KeyCode.channelDown),
+                  onUp: () => _dispatchKey(c, KeyCode.channelUp),
+                  onDown: () => _dispatchKey(c, KeyCode.channelDown),
                 ),
               ),
             ],
@@ -1278,19 +1444,21 @@ class _CustomLayout extends StatelessWidget {
               glowColor: AppTheme.danger,
               iconColor: AppTheme.danger,
               haptic: HapticStyle.power,
-              onTap: () => c.sendKey(KeyCode.power),
+              onTap: () => _dispatchKey(c, KeyCode.power),
               tooltip: s.power,
             ),
             GlassIconButton(
               icon: Icons.menu_book_rounded,
               size: 52,
-              onTap: () => c.sendKey(KeyCode.guide),
+              triggerOnDown: true,
+              onTap: () => _dispatchKey(c, KeyCode.guide),
               tooltip: s.guide,
             ),
             GlassIconButton(
               icon: Icons.input_rounded,
               size: 52,
-              onTap: () => c.sendKey(KeyCode.input),
+              triggerOnDown: true,
+              onTap: () => _dispatchKey(c, KeyCode.input),
               tooltip: s.input,
             ),
           ],
@@ -1317,7 +1485,9 @@ class _CustomLayout extends StatelessWidget {
                       icon: Icons.home_rounded,
                       size: 58,
                       glowColor: AppTheme.accent,
-                      onTap: () => c.sendKey(KeyCode.home),
+                      haptic: HapticStyle.confirm,
+                      triggerOnDown: true,
+                      onTap: () => _dispatchKey(c, KeyCode.home),
                       tooltip: s.home,
                     ),
                     GlassIconButton(
@@ -1337,7 +1507,8 @@ class _CustomLayout extends StatelessWidget {
                     GlassIconButton(
                       icon: Icons.volume_off_rounded,
                       size: 52,
-                      onTap: () => c.sendKey(KeyCode.volumeMute),
+                      triggerOnDown: true,
+                      onTap: () => _dispatchKey(c, KeyCode.volumeMute),
                       tooltip: s.mute,
                     ),
                     GlassIconButton(
@@ -1359,8 +1530,8 @@ class _CustomLayout extends StatelessWidget {
                 child: _VRocker(
                   icon: Icons.volume_up_rounded,
                   label: s.volShort,
-                  onUp: () => c.sendKey(KeyCode.volumeUp),
-                  onDown: () => c.sendKey(KeyCode.volumeDown),
+                  onUp: () => _dispatchKey(c, KeyCode.volumeUp),
+                  onDown: () => _dispatchKey(c, KeyCode.volumeDown),
                 ),
               ),
             ],
@@ -1391,17 +1562,21 @@ class _ClassicDpad extends StatelessWidget {
             Align(
               alignment: const Alignment(0.95, -0.95),
               child: _corner(Icons.info_outline_rounded, s.info,
-                  () => c.sendKey(KeyCode.info)),
+                  () => _dispatchKey(c, KeyCode.info)),
             ),
             Align(
               alignment: const Alignment(-0.95, 0.95),
-              child: _corner(DirIcons.back(context), s.back,
-                  () => c.sendKey(KeyCode.back)),
+              child: _corner(
+                DirIcons.back(context),
+                s.back,
+                () => _dispatchKey(c, KeyCode.back),
+                haptic: HapticStyle.confirm,
+              ),
             ),
             Align(
               alignment: const Alignment(0.95, 0.95),
               child: _corner(Icons.settings_rounded, s.settings,
-                  () => c.sendKey(KeyCode.settings)),
+                  () => _dispatchKey(c, KeyCode.settings)),
             ),
             // Outer ring (slightly inset so corner keys sit at the edges)
             Padding(
@@ -1417,32 +1592,34 @@ class _ClassicDpad extends StatelessWidget {
                   Align(
                     alignment: Alignment.topCenter,
                     child: _arrow(context, Icons.keyboard_arrow_up_rounded,
-                        s.up, () => c.sendKey(KeyCode.dpadUp)),
+                        s.up, () => _dispatchKey(c, KeyCode.dpadUp)),
                   ),
                   Align(
                     alignment: Alignment.bottomCenter,
                     child: _arrow(context, Icons.keyboard_arrow_down_rounded,
-                        s.down, () => c.sendKey(KeyCode.dpadDown)),
+                        s.down, () => _dispatchKey(c, KeyCode.dpadDown)),
                   ),
                   Align(
                     alignment: Alignment.centerLeft,
                     child: _arrow(context, Icons.keyboard_arrow_left_rounded,
-                        s.left, () => c.sendKey(KeyCode.dpadLeft)),
+                        s.left, () => _dispatchKey(c, KeyCode.dpadLeft)),
                   ),
                   Align(
                     alignment: Alignment.centerRight,
                     child: _arrow(context, Icons.keyboard_arrow_right_rounded,
-                        s.right, () => c.sendKey(KeyCode.dpadRight)),
+                        s.right, () => _dispatchKey(c, KeyCode.dpadRight)),
                   ),
                   Semantics(
                     button: true,
                     label: s.ok,
+                    onTap: () => _dispatchKey(c, KeyCode.dpadCenter),
                     excludeSemantics: true,
                     child: Pressable(
                       scale: 0.88,
                       haptic: HapticStyle.confirm,
+                      triggerOnDown: true,
                       glow: AppTheme.accent,
-                      onTap: () => c.sendKey(KeyCode.dpadCenter),
+                      onTap: () => _dispatchKey(c, KeyCode.dpadCenter),
                       child: Container(
                         width: 80,
                         height: 80,
@@ -1472,11 +1649,18 @@ class _ClassicDpad extends StatelessWidget {
     );
   }
 
-  Widget _corner(IconData icon, String label, VoidCallback onTap) {
+  Widget _corner(
+    IconData icon,
+    String label,
+    VoidCallback onTap, {
+    HapticStyle haptic = HapticStyle.tap,
+  }) {
     return GlassIconButton(
       icon: icon,
       size: 48,
       iconSize: 22,
+      haptic: haptic,
+      triggerOnDown: true,
       onTap: onTap,
       tooltip: label,
     );

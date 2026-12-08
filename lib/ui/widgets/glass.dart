@@ -30,43 +30,62 @@ class HoldRepeat extends StatefulWidget {
 class _HoldRepeatState extends State<HoldRepeat> {
   Timer? _initial;
   Timer? _repeat;
+  int? _activePointer;
 
   void _fire({required bool isRepeat}) {
-    final minGap = isRepeat ? 360 : 45;
-    switch (widget.haptic) {
-      case HapticStyle.none:
-        break;
-      case HapticStyle.tap:
-        if (!isRepeat) Haptics.tap();
-        break;
-      case HapticStyle.nav:
-        Haptics.nav(minGapMs: minGap);
-        break;
-      case HapticStyle.select:
-        if (!isRepeat) Haptics.select();
-        break;
-      case HapticStyle.confirm:
-        if (!isRepeat) Haptics.confirm();
-        break;
-      case HapticStyle.power:
-        if (!isRepeat) Haptics.power();
-        break;
-    }
     widget.onTrigger();
+    if (!isRepeat) {
+      switch (widget.haptic) {
+        case HapticStyle.none:
+          break;
+        case HapticStyle.tap:
+          Haptics.tap();
+          break;
+        case HapticStyle.nav:
+          Haptics.nav();
+          break;
+        case HapticStyle.select:
+          Haptics.select();
+          break;
+        case HapticStyle.confirm:
+          Haptics.confirm();
+          break;
+        case HapticStyle.power:
+          Haptics.power();
+          break;
+      }
+    }
   }
 
-  void _down() {
-    _fire(isRepeat: false); // immediate
-    _initial = Timer(widget.initialDelay, () {
-      _repeat = Timer.periodic(widget.interval, (_) => _fire(isRepeat: true));
-    });
+  void _scheduleNextRepeat() {
+    if (!mounted || _activePointer == null) return;
+    _fire(isRepeat: true);
+    _repeat = Timer(widget.interval, _scheduleNextRepeat);
   }
 
-  void _up() {
+  void _down(int pointer) {
+    if (_activePointer != null) return;
+    _up();
+    _activePointer = pointer;
+    _fire(isRepeat: false); // immediate on pointer-down
+    _initial = Timer(widget.initialDelay, _scheduleNextRepeat);
+  }
+
+  void _up([int? pointer]) {
+    if (pointer != null && _activePointer != null && pointer != _activePointer) {
+      return;
+    }
+    _activePointer = null;
     _initial?.cancel();
     _repeat?.cancel();
     _initial = null;
     _repeat = null;
+  }
+
+  @override
+  void deactivate() {
+    _up();
+    super.deactivate();
   }
 
   @override
@@ -77,10 +96,11 @@ class _HoldRepeatState extends State<HoldRepeat> {
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onTapDown: (_) => _down(),
-      onTapUp: (_) => _up(),
-      onTapCancel: _up,
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (e) => _down(e.pointer),
+      onPointerUp: (e) => _up(e.pointer),
+      onPointerCancel: (e) => _up(e.pointer),
       child: widget.child,
     );
   }
@@ -153,6 +173,10 @@ class Pressable extends StatefulWidget {
   final double scale;
   final HapticStyle haptic;
 
+  /// When true, fires [onTap] immediately on pointer-down (before finger lift)
+  /// so discrete remote buttons respond instantaneously without release delay.
+  final bool triggerOnDown;
+
   /// When set, a soft glow of this color pulses on press (used for OK / power).
   final Color? glow;
 
@@ -164,6 +188,7 @@ class Pressable extends StatefulWidget {
     this.onTapUp,
     this.scale = 0.9,
     this.haptic = HapticStyle.tap,
+    this.triggerOnDown = false,
     this.glow,
   });
 
@@ -216,9 +241,13 @@ class _PressableState extends State<Pressable>
   }
 
   void _down(_) {
-    _c.forward();
+    if (widget.triggerOnDown) {
+      widget.onTap?.call();
+    } else {
+      widget.onTapDown?.call();
+    }
     _fireHaptic();
-    widget.onTapDown?.call();
+    _c.forward();
   }
 
   void _up(_) {
@@ -231,10 +260,11 @@ class _PressableState extends State<Pressable>
     final interactive =
         widget.onTap != null || widget.onTapDown != null || widget.onTapUp != null;
     return GestureDetector(
+      behavior: HitTestBehavior.opaque,
       onTapDown: interactive ? _down : null,
       onTapUp: interactive ? _up : null,
       onTapCancel: () => _c.reverse(),
-      onTap: widget.onTap,
+      onTap: widget.triggerOnDown ? null : widget.onTap,
       child: AnimatedBuilder(
         animation: _scaleAnim,
         builder: (_, child) {
@@ -274,6 +304,7 @@ class GlassIconButton extends StatelessWidget {
   final Color? iconColor;
   final String? tooltip;
   final HapticStyle haptic;
+  final bool triggerOnDown;
 
   const GlassIconButton({
     super.key,
@@ -285,6 +316,7 @@ class GlassIconButton extends StatelessWidget {
     this.iconColor,
     this.tooltip,
     this.haptic = HapticStyle.tap,
+    this.triggerOnDown = false,
   });
 
   @override
@@ -293,6 +325,7 @@ class GlassIconButton extends StatelessWidget {
       onTap: onTap,
       haptic: haptic,
       glow: glowColor,
+      triggerOnDown: triggerOnDown,
       child: Container(
         width: size,
         height: size,
@@ -311,12 +344,18 @@ class GlassIconButton extends StatelessWidget {
         child: Icon(icon, size: iconSize, color: iconColor ?? AppTheme.textHi),
       ),
     );
-    final wrapped =
-        tooltip == null ? btn : Tooltip(message: tooltip!, child: btn);
+    final wrapped = tooltip == null
+        ? btn
+        : Tooltip(
+            message: tooltip!,
+            triggerMode: TooltipTriggerMode.manual,
+            child: btn,
+          );
     // Expose to screen readers (TalkBack/VoiceOver) as a labelled button.
     return Semantics(
       button: true,
       label: tooltip,
+      onTap: triggerOnDown ? onTap : null,
       excludeSemantics: true,
       child: wrapped,
     );

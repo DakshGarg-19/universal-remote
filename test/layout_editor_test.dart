@@ -432,5 +432,72 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.byType(LayoutEditorScreen), findsOneWidget);
     });
+
+    testWidgets(
+      'Control Palette scrolls horizontally and supports tap/vertical-drag placement after scrolling',
+      (tester) async {
+        tester.view.physicalSize = const Size(1080, 2340);
+        tester.view.devicePixelRatio = 3.0;
+        addTearDown(tester.view.reset);
+
+        final c = _TestAtvController();
+        addTearDown(c.dispose);
+
+        await tester.pumpWidget(_wrapApp(c, const LayoutEditorScreen()));
+        await tester.pump();
+
+        // Controls far to the right (Netflix) are initially outside viewport.
+        expect(find.text('Netflix'), findsNothing);
+
+        // Horizontal swipe/drag on the palette ListView scrolls cleanly.
+        final paletteScroll = find.byType(ListView);
+        await tester.drag(paletteScroll, const Offset(-450, 0));
+        await tester.pump();
+        await tester.drag(paletteScroll, const Offset(-450, 0));
+        await tester.pump();
+
+        // Scroll until Netflix chip is visible in the palette.
+        await tester.scrollUntilVisible(
+          find.text('Netflix'),
+          120,
+          scrollable: find.descendant(
+            of: paletteScroll,
+            matching: find.byType(Scrollable),
+          ),
+        );
+        await tester.pump();
+        expect(find.text('Netflix'), findsOneWidget);
+
+        // Vertical drag from the scrolled palette item places it onto the grid canvas
+        // without fighting horizontal scroll!
+        final netflixPos = tester.getCenter(find.text('Netflix'));
+        final gridCenter = tester.getCenter(find.byType(LayoutBuilder).first);
+        final drag = await tester.startGesture(netflixPos);
+        await tester.pump(const Duration(milliseconds: 40));
+        // Move vertically upward onto the canvas first, then to target cell.
+        await drag.moveBy(const Offset(0, -140));
+        await tester.pump(const Duration(milliseconds: 40));
+        await drag.moveTo(gridCenter);
+        await tester.pump(const Duration(milliseconds: 40));
+        await drag.up();
+        await tester.pump();
+
+        // Also verify tap-to-add after horizontal scroll places Power reliably.
+        await tester.scrollUntilVisible(
+          find.text('Power'),
+          120,
+          scrollable: find.descendant(
+            of: paletteScroll,
+            matching: find.byType(Scrollable),
+          ),
+        );
+        await tester.pump();
+        await tester.tap(find.text('Power'));
+        await tester.pump();
+
+        // At least Netflix or Power is now placed on the edit canvas.
+        expect(find.byKey(const ValueKey('edit-item-item_1')), findsOneWidget);
+      },
+    );
   });
 }

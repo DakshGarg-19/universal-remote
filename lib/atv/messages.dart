@@ -236,23 +236,53 @@ class RemoteMessages {
   }
 }
 
+/// Voice session event initiated or ended by the Android TV (field 30 / 32).
+sealed class RemoteVoiceEvent {
+  final int sessionId;
+  const RemoteVoiceEvent(this.sessionId);
+}
+
+class RemoteVoiceBeginEvent extends RemoteVoiceEvent {
+  final String packageName;
+  final int sampleRate;
+  const RemoteVoiceBeginEvent({
+    required int sessionId,
+    this.packageName = '',
+    this.sampleRate = 8000,
+  }) : super(sessionId);
+}
+
+class RemoteVoiceEndEvent extends RemoteVoiceEvent {
+  const RemoteVoiceEndEvent({required int sessionId}) : super(sessionId);
+}
+
 /// Decoded state of an active Android TV input field (RemoteTextFieldStatus).
 class RemoteTextFieldStatus {
   final int counterField;
   final String value;
   final int start;
   final int end;
+  final int int5;
   final String label;
+  final int imeCounter;
+  final String appPackage;
 
   const RemoteTextFieldStatus({
     required this.counterField,
     required this.value,
     this.start = 0,
     this.end = 0,
+    this.int5 = 0,
     this.label = '',
+    this.imeCounter = 0,
+    this.appPackage = '',
   });
 
-  static RemoteTextFieldStatus parse(Uint8List bytes) {
+  static RemoteTextFieldStatus parse(
+    Uint8List bytes, {
+    int imeCounter = 0,
+    String appPackage = '',
+  }) {
     final inner = ProtoReader(bytes).readAll();
     final valueBytes = inner[2]?.bytes;
     final labelBytes = inner[6]?.bytes;
@@ -261,7 +291,10 @@ class RemoteTextFieldStatus {
       value: valueBytes != null ? decodeUtf8(valueBytes) : '',
       start: inner[3]?.varint ?? 0,
       end: inner[4]?.varint ?? 0,
+      int5: inner[5]?.varint ?? 0,
       label: labelBytes != null ? decodeUtf8(labelBytes) : '',
+      imeCounter: imeCounter,
+      appPackage: appPackage,
     );
   }
 }
@@ -272,15 +305,23 @@ class RemoteIncoming {
   final int field; // top-level field number present
   final int? pingVal; // val1 of ping request, if any
   final int? voiceSessionId; // session_id of remote_voice_begin (field 30)
+  final String? voicePackageName; // package_name of remote_voice_begin
+  final int? voiceSampleRate; // sample_rate from optional voice_config
+  final int? voiceEndSessionId; // session_id of remote_voice_end (field 32)
   final RemoteTextFieldStatus? textFieldStatus;
   final int? imeCounter;
+  final bool imeHide;
 
   RemoteIncoming(
     this.field, {
     this.pingVal,
     this.voiceSessionId,
+    this.voicePackageName,
+    this.voiceSampleRate,
+    this.voiceEndSessionId,
     this.textFieldStatus,
     this.imeCounter,
+    this.imeHide = false,
   });
 
   static RemoteIncoming parse(Uint8List bytes) {
@@ -288,8 +329,12 @@ class RemoteIncoming {
     int field = 0;
     int? pingVal;
     int? voiceSessionId;
+    String? voicePackageName;
+    int? voiceSampleRate;
+    int? voiceEndSessionId;
     RemoteTextFieldStatus? textFieldStatus;
     int? imeCounter;
+    bool imeHide = false;
     while (reader.hasMore) {
       final f = reader.readField();
       field = f.number;
@@ -300,33 +345,80 @@ class RemoteIncoming {
       } else if (f.number == 20 && f.bytes != null) {
         // remote_ime_key_inject { app_info=1, text_field_status=2 }
         final inner = ProtoReader(f.bytes!).readAll();
+        final appBytes = inner[1]?.bytes;
+        String appPkg = '';
+        if (appBytes != null) {
+          final app = ProtoReader(appBytes).readAll();
+          final c = app[1]?.varint;
+          if (c != null) imeCounter = c;
+          final pkgBytes = app[12]?.bytes;
+          if (pkgBytes != null) appPkg = decodeUtf8(pkgBytes);
+        }
         final statusBytes = inner[2]?.bytes;
         if (statusBytes != null) {
-          textFieldStatus = RemoteTextFieldStatus.parse(statusBytes);
+          textFieldStatus = RemoteTextFieldStatus.parse(
+            statusBytes,
+            imeCounter: imeCounter ?? 0,
+            appPackage: appPkg,
+          );
         }
       } else if (f.number == 21 && f.bytes != null) {
         // remote_ime_batch_edit { ime_counter=1, field_counter=2 }
         final inner = ProtoReader(f.bytes!).readAll();
         imeCounter = inner[1]?.varint;
       } else if (f.number == 22 && f.bytes != null) {
-        // remote_ime_show_request { remote_text_field_status=2 (or 1) }
+        // remote_ime_show_request { remote_app_info=1, remote_text_field_status=2 }
         final inner = ProtoReader(f.bytes!).readAll();
-        final statusBytes = inner[2]?.bytes ?? inner[1]?.bytes;
-        if (statusBytes != null) {
-          textFieldStatus = RemoteTextFieldStatus.parse(statusBytes);
+        final appBytes = inner[1]?.bytes;
+        String appPkg = '';
+        if (appBytes != null) {
+          final app = ProtoReader(appBytes).readAll();
+          final c = app[1]?.varint;
+          if (c != null) imeCounter = c;
+          final pkgBytes = app[12]?.bytes;
+          if (pkgBytes != null) appPkg = decodeUtf8(pkgBytes);
         }
+        final statusBytes = inner[2]?.bytes;
+        if (statusBytes != null) {
+          textFieldStatus = RemoteTextFieldStatus.parse(
+            statusBytes,
+            imeCounter: imeCounter ?? 0,
+            appPackage: appPkg,
+          );
+        } else if (appBytes == null && inner.isEmpty) {
+          imeHide = true;
+        }
+      } else if (f.number == 23) {
+        // remote_ime_hide_request
+        imeHide = true;
       } else if (f.number == 30 && f.bytes != null) {
-        // remote_voice_begin { session_id = 1 }
+        // remote_voice_begin { session_id=1, package_name=2, voice_config=3 }
         final inner = ProtoReader(f.bytes!).readAll();
         voiceSessionId = inner[1]?.varint ?? 0;
+        final pkgBytes = inner[2]?.bytes;
+        if (pkgBytes != null) voicePackageName = decodeUtf8(pkgBytes);
+        final cfgBytes = inner[3]?.bytes;
+        if (cfgBytes != null) {
+          final cfg = ProtoReader(cfgBytes).readAll();
+          final sr = cfg[1]?.varint;
+          if (sr != null && sr > 0) voiceSampleRate = sr;
+        }
+      } else if (f.number == 32 && f.bytes != null) {
+        // remote_voice_end { session_id = 1 }
+        final inner = ProtoReader(f.bytes!).readAll();
+        voiceEndSessionId = inner[1]?.varint ?? 0;
       }
     }
     return RemoteIncoming(
       field,
       pingVal: pingVal,
       voiceSessionId: voiceSessionId,
+      voicePackageName: voicePackageName,
+      voiceSampleRate: voiceSampleRate,
+      voiceEndSessionId: voiceEndSessionId,
       textFieldStatus: textFieldStatus,
       imeCounter: imeCounter,
+      imeHide: imeHide,
     );
   }
 }

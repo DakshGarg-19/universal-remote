@@ -67,6 +67,22 @@ int? keyCodeForChar(String ch) {
       return 81; // KEYCODE_PLUS
     case '/':
       return 76; // KEYCODE_SLASH
+    case ';':
+      return 74; // KEYCODE_SEMICOLON
+    case '\'':
+      return 75; // KEYCODE_APOSTROPHE
+    case '=':
+      return 70; // KEYCODE_EQUALS
+    case '[':
+      return 71; // KEYCODE_LEFT_BRACKET
+    case ']':
+      return 72; // KEYCODE_RIGHT_BRACKET
+    case '\\':
+      return 73; // KEYCODE_BACKSLASH
+    case '*':
+      return 17; // KEYCODE_STAR
+    case '`':
+      return 68; // KEYCODE_GRAVE
     default:
       return null;
   }

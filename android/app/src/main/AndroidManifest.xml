@@ -6,6 +6,8 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
     <!-- Voice search (push-to-talk to the TV) -->
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <!-- Tactile button feedback -->
+    <uses-permission android:name="android.permission.VIBRATE"/>
     <!-- Infrared blaster control for legacy TVs -->
     <uses-permission android:name="android.permission.TRANSMIT_IR"/>
     <application

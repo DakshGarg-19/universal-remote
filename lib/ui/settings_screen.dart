@@ -1,7 +1,9 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../atv/atv_controller.dart';
+import '../atv/diagnostics.dart';
 import '../i18n/strings.dart';
 import 'layout_editor_screen.dart';
 import 'layout_models.dart';
@@ -60,10 +62,7 @@ class SettingsScreen extends StatelessWidget {
                       child: _LayoutCard(
                         layout: RemoteLayout.classic,
                         selected: c.layout == RemoteLayout.classic,
-                        onTap: () {
-                          Haptics.select();
-                          c.setLayout(RemoteLayout.classic);
-                        },
+                        onTap: () => c.setLayout(RemoteLayout.classic),
                       ),
                     ),
                     Padding(
@@ -71,10 +70,7 @@ class SettingsScreen extends StatelessWidget {
                       child: _LayoutCard(
                         layout: RemoteLayout.custom,
                         selected: c.layout == RemoteLayout.custom,
-                        onTap: () {
-                          Haptics.select();
-                          c.setLayout(RemoteLayout.custom);
-                        },
+                        onTap: () => c.setLayout(RemoteLayout.custom),
                       ),
                     ),
                     Padding(
@@ -94,10 +90,7 @@ class SettingsScreen extends StatelessWidget {
                               def: def,
                               selected: c.layout == RemoteLayout.userCustom &&
                                   c.activeCustomLayoutId == def.id,
-                              onSelect: () {
-                                Haptics.select();
-                                c.selectCustomLayout(def.id);
-                              },
+                              onSelect: () => c.selectCustomLayout(def.id),
                               onEdit: () {
                                 Haptics.select();
                                 Navigator.of(context).push(
@@ -203,6 +196,54 @@ class SettingsScreen extends StatelessWidget {
                         ],
                       ),
                     ),
+                    const SizedBox(height: 10),
+                    GlassPanel(
+                      radius: AppTheme.rMd,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 16, vertical: 10),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.bug_report_outlined,
+                              color: AppTheme.accent, size: 22),
+                          const SizedBox(width: 14),
+                          const Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text('Diagnostics',
+                                    style: TextStyle(
+                                        color: AppTheme.textHi, fontSize: 15)),
+                                Text('Test vibration & inspect runtime logs',
+                                    style: TextStyle(
+                                        color: AppTheme.textMid, fontSize: 12)),
+                              ],
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: () async {
+                              final res = await Haptics.runDiagnosticTest();
+                              if (!context.mounted) return;
+                              final summary =
+                                  'vib=${res['executed']} (${res['method']}) · hw=${res['hasVibrator']} · amp=${res['hasAmplitudeControl']} · usage=${res['usage']} · pwrSave=${res['powerSaveMode']} · osTouch=${res['systemTouchHaptics']}';
+                              ScaffoldMessenger.of(context)
+                                ..hideCurrentSnackBar()
+                                ..showSnackBar(SnackBar(
+                                  content: Text(summary),
+                                  backgroundColor: AppTheme.surface,
+                                  behavior: SnackBarBehavior.floating,
+                                ));
+                            },
+                            child: const Text('Test Vib',
+                                style: TextStyle(color: AppTheme.accent)),
+                          ),
+                          TextButton(
+                            onPressed: () => _openDiagnosticsSheet(context),
+                            child: const Text('Logs',
+                                style: TextStyle(color: AppTheme.textHi)),
+                          ),
+                        ],
+                      ),
+                    ),
                     const SizedBox(height: 20),
                     _SectionLabel(s.about),
                     GlassPanel(
@@ -255,6 +296,15 @@ class SettingsScreen extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+
+  void _openDiagnosticsSheet(BuildContext context) {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: Colors.transparent,
+      isScrollControlled: true,
+      builder: (_) => const _DiagnosticsSheet(),
     );
   }
 
@@ -574,6 +624,148 @@ class _SectionLabel extends StatelessWidget {
           fontWeight: FontWeight.w700,
           letterSpacing: 1.2,
         ),
+      ),
+    );
+  }
+}
+
+class _DiagnosticsSheet extends StatefulWidget {
+  const _DiagnosticsSheet();
+
+  @override
+  State<_DiagnosticsSheet> createState() => _DiagnosticsSheetState();
+}
+
+class _DiagnosticsSheetState extends State<_DiagnosticsSheet> {
+  Future<void> _probe(String usage) async {
+    await Haptics.runDiagnosticTest(usage: usage);
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final entries = DiagnosticLog.instance.entries.reversed.toList();
+    final latencySummary = CommandLatencyTracker.instance.samples.isNotEmpty
+        ? CommandLatencyTracker.instance.summary()
+        : null;
+    return Container(
+      margin: const EdgeInsets.all(10),
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 20),
+      constraints: BoxConstraints(
+        maxHeight: MediaQuery.of(context).size.height * 0.72,
+      ),
+      decoration: BoxDecoration(
+        color: AppTheme.bg1,
+        borderRadius: BorderRadius.circular(AppTheme.rXl),
+        border: Border.all(color: AppTheme.glassStroke),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.bug_report_outlined, color: AppTheme.accent),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Diagnostics (${entries.length})',
+                  style: const TextStyle(
+                    color: AppTheme.textHi,
+                    fontSize: 17,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              TextButton(
+                onPressed: () async {
+                  await Clipboard.setData(
+                    ClipboardData(text: DiagnosticLog.instance.exportText()),
+                  );
+                  if (!context.mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('Diagnostic logs copied to clipboard'),
+                      backgroundColor: AppTheme.surface,
+                      behavior: SnackBarBehavior.floating,
+                    ),
+                  );
+                },
+                child: const Text('Copy',
+                    style: TextStyle(color: AppTheme.accent)),
+              ),
+              TextButton(
+                onPressed: () {
+                  DiagnosticLog.instance.clear();
+                  setState(() {});
+                },
+                child: const Text('Clear',
+                    style: TextStyle(color: AppTheme.textMid)),
+              ),
+              IconButton(
+                icon: const Icon(Icons.close_rounded, color: AppTheme.textMid),
+                onPressed: () => Navigator.pop(context),
+              ),
+            ],
+          ),
+          if (latencySummary != null) ...[
+            const SizedBox(height: 4),
+            Text(
+              'Latency: $latencySummary',
+              style: const TextStyle(
+                color: AppTheme.success,
+                fontSize: 11.5,
+                fontFamily: 'monospace',
+              ),
+            ),
+          ],
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 6,
+            children: [
+              ActionChip(
+                label: const Text('PhysEmu', style: TextStyle(fontSize: 11)),
+                onPressed: () => _probe('physical_emulation'),
+              ),
+              ActionChip(
+                label: const Text('Touch', style: TextStyle(fontSize: 11)),
+                onPressed: () => _probe('touch'),
+              ),
+              ActionChip(
+                label: const Text('Media', style: TextStyle(fontSize: 11)),
+                onPressed: () => _probe('media'),
+              ),
+              ActionChip(
+                label: const Text('Default', style: TextStyle(fontSize: 11)),
+                onPressed: () => _probe('default'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Expanded(
+            child: entries.isEmpty
+                ? const Center(
+                    child: Text(
+                      'No diagnostic events yet.\nUse buttons, voice, or text input first.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: AppTheme.textMid, fontSize: 13),
+                    ),
+                  )
+                : ListView.builder(
+                    itemCount: entries.length,
+                    itemBuilder: (_, i) => Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 2),
+                      child: Text(
+                        entries[i],
+                        style: const TextStyle(
+                          color: AppTheme.textMid,
+                          fontSize: 11.5,
+                          fontFamily: 'monospace',
+                        ),
+                      ),
+                    ),
+                  ),
+          ),
+        ],
       ),
     );
   }

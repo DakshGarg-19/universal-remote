@@ -5,7 +5,8 @@ import 'key_codes.dart';
 import 'remote_client.dart';
 
 /// Adapts the existing Google/Android TV [RemoteClient] to [RemoteBackend].
-class GoogleTvBackend implements RemoteBackend, ImeCapableBackend {
+class GoogleTvBackend
+    implements RemoteBackend, ImeCapableBackend, VoiceSessionBackend {
   final RemoteClient _client;
 
   GoogleTvBackend({required String host, required SecurityContext context})
@@ -59,6 +60,9 @@ class GoogleTvBackend implements RemoteBackend, ImeCapableBackend {
         text: text,
       );
 
+  @override
+  void invalidateIme() => _client.invalidateIme();
+
   // Google TV has no mouse channel; map a click to DPAD_CENTER.
   @override
   void moveCursor(double dx, double dy) {}
@@ -81,6 +85,20 @@ class GoogleTvBackend implements RemoteBackend, ImeCapableBackend {
 
   @override
   void endVoice() => _client.endVoice();
+
+  @override
+  Stream<RemoteVoiceEvent> get voiceEventStream => _client.voiceEventStream;
+
+  @override
+  int get activeVoiceSampleRate => _client.activeVoiceSampleRate;
+
+  @override
+  void acceptVoiceSession(int sessionId, {int sampleRate = 8000}) =>
+      _client.acceptVoiceSession(sessionId, sampleRate: sampleRate);
+
+  @override
+  void rejectVoiceSession(int sessionId) =>
+      _client.rejectVoiceSession(sessionId);
 
   @override
   void disconnect() => _client.disconnect();
